@@ -1,7 +1,9 @@
 param(
-    [Parameter(Mandatory = $true)][string]$InstallRoot,
+    [string]$InstallRoot,
     [ValidateSet('global', 'chinese')][string]$Edition = 'global',
     [ValidateRange(1, 5)][int]$Boots = 3,
+    [switch]$KitsuneInstall,
+    [switch]$TestConfiguration,
     [string]$ReportPath
 )
 
@@ -17,10 +19,12 @@ if ($parseErrors.Count -gt 0) { throw 'Kitsune.ps1 has parse errors.' }
 } | ForEach-Object { $_.Extent.Text }) -join "`n")))
 
 Assert-Administrator
-$installResult = Invoke-NativeCommand -FilePath (Get-WindowsPowerShellPath) -Arguments @(
+$discovery = @(
     '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', (Join-Path $repoRoot 'scripts\MuMuConfig.ps1'),
-    '-Action', 'FindInstall', '--install-root', $InstallRoot, '--edition', $Edition, '--json'
+    '-Action', 'FindInstall', '--edition', $Edition, '--json'
 )
+if ($InstallRoot) { $discovery += @('--install-root', $InstallRoot) }
+$installResult = Invoke-NativeCommand -FilePath (Get-WindowsPowerShellPath) -Arguments $discovery
 $installs = @($installResult.Text | ConvertFrom-Json)
 if ($installs.Count -ne 1) { throw 'Expected exactly one test installation.' }
 $context = [pscustomobject]@{
@@ -40,7 +44,23 @@ $instancePath = [IO.Path]::GetFullPath((Join-Path $vmsPath $vmName))
 if (-not $instancePath.StartsWith($vmsPath + '\', [StringComparison]::OrdinalIgnoreCase) -or
     (Test-Path -LiteralPath $instancePath)) { throw 'Unsafe or occupied integration-test instance path.' }
 $testName = 'BootRegression-' + [Guid]::NewGuid().ToString('N')
-$creationAttempted = $false
+$ownedCreation = $null
+$ownedName = $null
+function Get-TestIdentity {
+    $result = Invoke-Manager -Context $context -Arguments @('info', '-v', $context.Instance)
+    $identity = Convert-ManagerJson -Result $result -Description 'Disposable instance identity'
+    foreach ($path in @($instancePath, "$instancePath\configs", "$instancePath\configs\extra_config.json")) {
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link in disposable instance $path" }
+    }
+    $extra = [IO.File]::ReadAllText("$instancePath\configs\extra_config.json") | ConvertFrom-Json
+    if ($identity.error_code -ne 0 -or $identity.index -ne $context.Instance -or $identity.android_version -ne '12.0' -or
+        [int64]$identity.created_timestamp -le 0 -or [string]$identity.created_timestamp -ne [string]$extra.createTime -or
+        ($ownedCreation -and $ownedCreation -ne $identity.created_timestamp) -or ($ownedName -and $ownedName -cne $extra.playerName)) {
+        throw "Cannot prove ownership of index $index. Refusing further actions including deletion."
+    }
+    return $identity
+}
+$timerTotal = [Diagnostics.Stopwatch]::StartNew()
 $report = [ordered]@{
     mumu_version = (Convert-ManagerJson -Result (Invoke-Manager -Context $context -Arguments @('version')) -Description 'MuMu version').version
     instance = $index
@@ -51,12 +71,23 @@ $report = [ordered]@{
 }
 
 try {
-    $creationAttempted = $true
+    $missing = Invoke-Manager -Context $context -Arguments @('info', '-v', $context.Instance) -AllowFailure
+    if ($missing.TimedOut -or ($missing.Text | ConvertFrom-Json).errcode -ne -200 -or (Test-Path -LiteralPath $instancePath)) {
+        throw "Manager could not confirm that test index $index is free."
+    }
+    $earliest = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000L
     Write-Step "Creating disposable Android 12 instance $index ($testName)"
     $created = Invoke-Manager -Context $context -Arguments @('create', '-v', $context.Instance, '--version', '12') -TimeoutSeconds 180 -ShowOutput
     if (-not (Test-Path -LiteralPath $instancePath -PathType Container)) { throw "MuMu did not create the requested test instance: $($created.Text)" }
+    $owner = Get-TestIdentity
+    if ([long]$owner.created_timestamp -lt $earliest) { throw 'Instance predates creation request.' }
+    $ownedCreation = $owner.created_timestamp
     [void](Invoke-Manager -Context $context -Arguments @('rename', '-v', $context.Instance, '-n', $testName) -ShowOutput)
 
+    $renamed = Get-TestIdentity
+    if ($renamed.name -cne $testName) { throw 'Could not verify the unique test name.' }
+    $ownedName = $testName
+    [void](Get-TestIdentity)
     for ($boot = 1; $boot -le $Boots; $boot++) {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $info = Invoke-ColdBoot -Context $context
@@ -109,9 +140,93 @@ try {
         }
         Write-Step "Live cold boot $boot of $Boots passed in $($report.boots[-1].seconds) seconds"
     }
+    [void](Get-TestIdentity)
+    if ((Resolve-TargetInstance -Context $context) -ne $context.Instance) { throw 'Auto-selection did not choose the running test guest.' }
+    $report.auto_selected = $context.Instance
+    if ($TestConfiguration) {
+        Stop-Instance $context
+        [void](Get-TestIdentity)
+        $configModule = New-Module -ArgumentList (Join-Path $repoRoot 'scripts\MuMuConfig.ps1') -ScriptBlock {
+            param($Path)
+            . $Path
+            $script:Options.NoKill = $true
+            $script:Options.Json = $true
+        }
+        $configDir = Join-Path $instancePath 'configs'
+        $paths = @('customer_config.json','vm_config.json','shell_config.json') | ForEach-Object { Join-Path $configDir $_ }
+        $hashes = @((Get-FileHash -LiteralPath $paths).Hash)
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($step in 'dry','setup','repeat','restore','restored') {
+            [void](Get-TestIdentity)
+            if ($step -eq 'setup') {
+                # Simulate a racing writer after validation, with the second
+                # target locked against replacement. Only this guest is eligible.
+                $lock = [IO.File]::Open($paths[1],'Open','Read','Read')
+                $failed = $false
+                try {
+                    & $configModule {
+                        param($Install,$Id)
+                        $script:Options.DryRun = $false
+                        Invoke-InstallPlan -Install $Install -Instance $Id
+                    } $context.Install $context.Instance | Out-Null
+                } catch { $failed = $true } finally { $lock.Dispose() }
+                if (-not $failed -or ($hashes -join ',') -ne (@((Get-FileHash -LiteralPath $paths).Hash) -join ',')) {
+                    throw 'The locked-file recovery did not preserve the original guest.'
+                }
+                $report.lock_recovery = $true
+            }
+            $result = & $configModule {
+                param($Install,$Id,$Step)
+                $script:Options.DryRun = $Step -eq 'dry'
+                Invoke-InstallPlan -Install $Install -Instance $Id -Restore:($Step -like 'restore*')
+            } $context.Install $context.Instance $step
+            if ($result.instances.Count -ne 1 -or $result.instances[0].instance -ne $vmName) { throw 'Configuration escaped the disposable instance.' }
+            switch ($step) {
+                'dry' {
+                    if ($result.files_changed -ne 0 -or $result.files_would_change -lt 2) { throw 'Wrong preview.' }
+                    $expected = $result.files_would_change
+                }
+                'setup' {
+                    $settings = Get-InstanceSettings $context
+                    Write-Step "After setup, Manager reports root=$($settings.root_permission) readonly=$($settings.system_disk_readonly)"
+                    if ([string]$settings.root_permission -ne 'true' -or [string]$settings.system_disk_readonly -ne 'false') {
+                        throw 'MuMuManager did not confirm the configured settings.'
+                    }
+                    $customer = [IO.File]::ReadAllText($paths[0]) | ConvertFrom-Json
+                    $vm = [IO.File]::ReadAllText($paths[1]) | ConvertFrom-Json
+                    if ($result.files_changed -ne $expected -or $customer.setting.other_setting.root_mode -ne '1' -or
+                        $customer.setting.disk_share.mode.choose -ne 'disk_share.mode.writable' -or
+                        ($vm.vm.system_vdi.sharable -ne 'Writable' -and $vm.system_vdi.sharable -ne 'Writable')) { throw 'Setup verification failed.' }
+                }
+                'repeat' { if ($result.files_changed) { throw 'Setup was not idempotent.' } }
+                'restore' { if ($result.files_restored -ne $expected) { throw 'Incomplete restore.' } }
+                'restored' { if ($result.files_restored) { throw 'Restore was not idempotent.' } }
+            }
+            if ($step -in @('dry','restore','restored') -and ($hashes -join ',') -ne (@((Get-FileHash -LiteralPath $paths).Hash) -join ',')) {
+                throw "Original files do not match after $step."
+            }
+        }
+        $report.config_seconds = [math]::Round($watch.Elapsed.TotalSeconds, 3)
+        Write-Step 'Verified preview, setup, repeat and byte-for-byte restore on the disposable guest'
+        if ($KitsuneInstall) { [void](Start-Instance $context) }
+    }
+    if ($KitsuneInstall) {
+        [void](Get-TestIdentity)
+        if ($TestConfiguration -and (Resolve-TargetInstance -Context $context) -ne $context.Instance) { throw 'Auto-selection did not choose our running test instance.' }
+        # Pin the checked selection across interactive confirmations, even if
+        # another guest starts while the user is responding to a dialog.
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        & (Join-Path $repoRoot 'Kitsune.bat') install --install-root $context.Install.install_root --edition $Edition --instance $context.Instance --boots $Boots
+        $code = $LASTEXITCODE
+        $report.install_seconds = [math]::Round($watch.Elapsed.TotalSeconds, 3)
+        $report.install_exit = $code
+        if ($code -ne 0) { throw "Kitsune.bat install failed on disposable instance $index with exit $code." }
+    }
 } finally {
-    if ($creationAttempted -and (Test-Path -LiteralPath $instancePath -PathType Container)) {
-        try { Stop-Instance -Context $context } catch { Write-Warning "Clean shutdown failed; asking MuMu to delete its disposable instance: $_" }
+    if ($ownedCreation -and (Test-Path -LiteralPath $instancePath -PathType Container)) {
+        [void](Get-TestIdentity)
+        Stop-Instance -Context $context
+        [void](Get-TestIdentity)
         Write-Step "Deleting disposable instance $index ($testName)"
         [void](Invoke-Manager -Context $context -Arguments @('delete', '-v', $context.Instance, '--version', '12') -TimeoutSeconds 180 -ShowOutput)
         if (Test-Path -LiteralPath $instancePath) { throw "MuMu did not remove disposable instance $index." }
@@ -119,6 +234,7 @@ try {
     $after = @(Get-ChildItem -LiteralPath $vmsPath -Directory | Select-Object -ExpandProperty Name | Sort-Object)
     $report.cleaned_up = (-not (Test-Path -LiteralPath $instancePath))
     $report.remaining_directories = $after
+    $report.total_seconds = [math]::Round($timerTotal.Elapsed.TotalSeconds, 3)
     if ($ReportPath) {
         $reportFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($reportFile))

@@ -28,6 +28,12 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Update-MuMuInstaller.ps1 -VerifyOnly
           if ($LASTEXITCODE -ne 0) { throw 'Committed installer verification failed.' }
 
+      - name: Verify the same checkout with PowerShell 7
+        shell: pwsh
+        run: |
+          pwsh.exe -NoProfile -File .\scripts\Update-MuMuInstaller.ps1 -VerifyOnly
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 installer verification failed.' }
+
       - name: Run regression suites
         shell: powershell
         run: |

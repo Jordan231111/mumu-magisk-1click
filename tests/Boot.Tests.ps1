@@ -133,6 +133,91 @@ try {
         try { Start-Instance -Context $context -TimeoutSeconds 1 -MaxAttempts 1 | Out-Null } catch { $message = $_.Exception.Message }
         Assert-True ($message -match 'boot_probe_exit=124' -and $message -match 'boot_probe_timed_out=True' -and $message -match 'probe diagnostic') 'Boot failure hid the shell probe diagnostics or accepted manager state alone.'
     }
+    & {
+        . $definitions
+        $ctx = [pscustomobject]@{
+            Install = [pscustomobject]@{ edition='global'; install_root=$testRoot; vms_path=$vms }
+            Instance = '0'
+        }
+        $script:Probes = $script:Snapshots = 0
+        function Get-MuMuProcessSnapshot {
+            $script:Snapshots++
+            [pscustomobject]@{ Devices=@(); Headless=@() }
+        }
+        function Invoke-Manager {
+            param($Context,$Arguments)
+            $script:Probes++
+            [pscustomobject]@{ ExitCode=0; Text='1'; ErrorText=if ($script:Probes -eq 1) { 'warning' } else { '' } }
+        }
+        Assert-True (-not (Get-InstanceInfo $ctx).is_android_started) 'Mixed stderr/stdout boot response accepted.'
+        Assert-True (Get-InstanceInfo $ctx).is_android_started 'A fresh valid probe was ignored.'
+        Assert-True ($script:Snapshots -eq 2 -and $script:Probes -eq 2) 'A stale process snapshot or probe was reused.'
+        $configs = "$vms\MuMuPlayerGlobal-12.0-0\configs"
+        [void][IO.Directory]::CreateDirectory($configs)
+        [IO.File]::WriteAllText("$configs\extra_config.json",'{"series":"15.0"}')
+        $rejected = $false
+        try { Get-InstanceInfo $ctx | Out-Null } catch { $rejected = $_.Exception.Message -match 'disagree' }
+        Assert-True ($rejected -and $script:Probes -eq 2) 'Changed guest identity was ignored during polling.'
+        $script:Guest = [pscustomobject]@{ ExitCode=1; Text='31'; TimedOut=$false }
+        function Invoke-ManagerShell { $script:Guest }
+        foreach ($sample in @(@(1,'31'), @(0,'35'), @(0,"31`n32"))) {
+            $script:Guest.ExitCode, $script:Guest.Text = $sample
+            $rejected = $false
+            try { Assert-Android12Guest $ctx } catch { $rejected = $true }
+            Assert-True $rejected 'Failed or unsupported guest SDK was accepted.'
+        }
+        $script:Guest.ExitCode = 0
+        $script:Guest.Text = '32'
+        Assert-Android12Guest $ctx
+        $failed = $false
+        try { Convert-ManagerJson ([pscustomobject]@{ExitCode=0; Text='{"errcode":-9}'}) 'test' } catch { $failed=$true }
+        Assert-True $failed 'A manager error was accepted as valid JSON success.'
+    }
+
+    & {
+        . $definitions
+        $script:Time = 0
+        $script:Stops = 0
+        $script:Poll = 0
+        function Get-ClockMs { $script:Time }
+        function Start-Sleep { param($Milliseconds) $script:Time += $Milliseconds }
+        function Get-InstanceInfo {
+            $script:Poll++
+            [pscustomobject]@{ is_android_started=($script:Poll -eq 3); is_process_started=$false; boot_probe_timed_out=($script:Poll -eq 1) }
+        }
+        function Get-ManagerRuntime { [pscustomobject]@{ is_process_started=$false; is_android_started=$false } }
+        function Invoke-Manager {
+            param($Context,$Arguments,$Deadline)
+            Assert-True ($Arguments[-1] -eq 'shutdown' -and $Deadline -eq 90000) 'Shutdown missed the outer deadline.'
+            $script:Stops++
+        }
+        Stop-Instance ([pscustomobject]@{ Instance='1' })
+        Assert-True ($script:Stops -eq 1 -and $script:Time -ge 8500) 'Transient stop or timeout bypassed the shutdown stability window.'
+    }
+    & {
+        . $definitions
+        $folder = [IO.Directory]::CreateDirectory("$testRoot\nx_device\12.0\shell")
+        [IO.File]::WriteAllText("$($folder.FullName)\adb.exe",'fixture')
+        $ctx = [pscustomobject]@{ Install=[pscustomobject]@{install_root=$testRoot}; Instance='0' }
+        $script:BootId = [guid]::NewGuid().ToString()
+        $script:AdbId = 'wrong'
+        $script:Invocations = 0
+        function Get-ManagerRuntime { [pscustomobject]@{adb_host_ip='127.0.0.1'; adb_port=16000} }
+        function Invoke-ManagerShell { [pscustomobject]@{ ExitCode=0; Text=$script:BootId } }
+        function Invoke-NativeCommand {
+            param($FilePath,$Arguments)
+            if ($Arguments[0] -ne '-s' -or $Arguments[1] -ne '127.0.0.1:16000') { throw 'ADB used an unselected target.' }
+            if ($Arguments[-1] -ne 'cat /proc/sys/kernel/random/boot_id') { $script:Invocations++ }
+            [pscustomobject]@{ ExitCode=0; Text=$script:AdbId }
+        }
+        Assert-True (-not (Test-ExistingAdbTransport $ctx)) 'A different guest on a reused ADB port was accepted.'
+        $script:AdbId = $script:BootId
+        Assert-True (Test-ExistingAdbTransport $ctx) 'Matching boot identity rejected.'
+        $script:AdbId = 'changed'
+        $refused = $false
+        try { Invoke-Manager $ctx @('adb','-v','0','-c','shell id -u') | Out-Null } catch { $refused = $true }
+        Assert-True ($refused -and $script:Invocations -eq 0) 'A stale connection was used after another boot.'
+    }
     Write-Host "Boot regression tests passed ($script:Assertions assertions)."
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)

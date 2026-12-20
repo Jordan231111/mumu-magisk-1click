@@ -54,7 +54,7 @@ function New-MuMuFixture {
     )
 
     $installRoot = Join-Path $testRoot "Netease\$FolderName"
-    $configRoot = Join-Path $installRoot 'vms\MuMuPlayer-12.0-0\configs'
+    $configRoot = Join-Path $installRoot "vms\$FolderName-0\configs"
     $baseConfigRoot = Join-Path $installRoot 'vms\MuMuPlayer-12.0-base\configs'
     $nxMainRoot = Join-Path $installRoot 'nx_main\configs'
     $userFolder = 'MuMuPlayer'
@@ -74,6 +74,8 @@ function New-MuMuFixture {
         $expectedBaseRoot = Join-Path $installRoot "vms\$baseName"
         New-Item -ItemType Directory -Path $engineBaseRoot -Force | Out-Null
         $vdiHeader = [System.Text.Encoding]::ASCII.GetBytes("<<< Oracle VM VirtualBox Disk Image >>>`n".PadRight(64, [char]0))
+        $vdiHeader += [byte[]]@(0x7F,0x10,0xDA,0xBE,1,0,1,0,0x90,1,0,0)
+        $vdiHeader += [byte[]]::new(396)
         [System.IO.File]::WriteAllBytes((Join-Path $engineBaseRoot 'system.vdi'), $vdiHeader)
     }
 
@@ -352,6 +354,19 @@ try {
 
     $apkSha256 = (Get-FileHash -LiteralPath $kitsuneApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Assert-True ($apkSha256 -eq 'fac319d2de262fcfff1684e13e1a5c61c486d2a773a7a8ffcfdbfe6f763a7fd4') 'Bundled Kitsune APK is not the pinned v31.0-25fa2159 asset.'
+    # Baseline integrity for the unchanged offline assets. The Global
+    # bootstrap has separate release metadata and signature verification.
+    $pinned = @{
+        'MuMuInstaller.exe'='CA27F5FFE24DD12B91AB17060DFD7CB08427850D6292853526DE5237B408F1EA'
+        'Tools\core-patch-4.9.apk'='1BDC47D5B48AFFFD37948A9F5638AE6A5F3D4D02CA01AE36143588284B979996'
+        'Tools\HMA-OSS-oss-161-release.apk'='059F9FA4A2CCDEF83F281D9434C852D29A0728D5E0E4E0F1E13D96FADE6947CD'
+        'Tools\mtmanager.apk'='27E4AF2C22FC5A726C50C754AD88F1C888F80278453FA950EE86F5ED032CAC22'
+        'Tools\NeoZygisk-v2.3-282-8b12252-release.zip'='954504877735B083D18E467B30C84DBAEFAAF85DA4466B3A6FEC74457890C5B3'
+        'Tools\Vector-v2.0-3043-Release.zip'='94042FC223A00C7C3AB94193AD929C814B8309E00F5D25A29A1733F60165869A'
+    }
+    foreach ($name in $pinned.Keys) {
+        Assert-True ((Get-FileHash -LiteralPath (Join-Path $repoRoot $name) -Algorithm SHA256).Hash -ceq $pinned[$name]) "Unexpected change to bundled asset $name."
+    }
     $guestBytes = [System.IO.File]::ReadAllBytes($guestSanitizerPath)
     Assert-True (-not ($guestBytes -contains 13)) 'Guest sanitizer contains CRLF; Android shell scripts must remain LF-only.'
 

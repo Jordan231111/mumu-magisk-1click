@@ -91,20 +91,28 @@ try {
         $script:StopIds = @()
         $script:ProcessLookups = 0
         function Write-Log { param($Message) }
-        function Get-Service { param($Name, $ErrorAction) }
+        function Get-Service { throw 'Unrelated service targeted.' }
         function Stop-Service { throw 'A real service must never be stopped by this test.' }
         function Get-Process {
             param($Name, $ErrorAction)
             $script:ProcessLookups++
-            [pscustomobject]@{ Id = 41001; ProcessName = 'MuMuNxMain' }
+            foreach ($row in @(
+                @(41001, 'MuMuNxMain', 'C:\MuMu'),
+                @(41002, 'MuMuPlayerRemoteBackend', 'C:\MuMu'),
+                @(41003, 'MuMuNxMain', 'C:\MuMuOther'),
+                @(41004, 'MuMuManager', '')
+            )) {
+                $proc = [pscustomobject]@{ Id=$row[0]; ProcessName=$row[1]; Path="$($row[2])\nx_main\$($row[1]).exe" }
+                $proc | Add-Member ScriptMethod WaitForExit { $true }
+                $proc | Add-Member ScriptMethod Dispose { }
+                $proc
+            }
         }
-        function Stop-Process { param($Id, [switch]$Force, $ErrorAction) $script:StopIds += $Id }
+        function Stop-Process { param($InputObject, [switch]$Force, $ErrorAction) $script:StopIds += $InputObject.Id }
         function Get-CimInstance {
             param($ClassName, $ErrorAction)
-            if ($ClassName -eq 'Win32_Process') {
-                [pscustomobject]@{ ProcessId = 41001; Name = 'MuMuNxMain.exe'; ExecutablePath = 'C:\MuMu\nx_main\MuMuNxMain.exe' }
-                [pscustomobject]@{ ProcessId = 41002; Name = 'MuMuPlayerRemoteBackend.exe'; ExecutablePath = 'C:\MuMu\nx_main\MuMuPlayerRemoteBackend.exe' }
-                [pscustomobject]@{ ProcessId = 41003; Name = 'unrelated.exe'; ExecutablePath = 'C:\MuMuOther\unrelated.exe' }
+            if ($ClassName -eq 'Win32_Service') {
+                [pscustomobject]@{ Name='MuMuPlayerService'; PathName='"C:\AnotherMuMu\service.exe"' }
             }
         }
         Stop-MuMuProcesses -Installs @([pscustomobject]@{ install_root = 'C:\MuMu' })
@@ -114,7 +122,7 @@ try {
         function Find-MuMuInstall { param($Edition) [pscustomobject]@{ install_root = 'C:\fixture' } }
         function Stop-MuMuProcesses { throw 'Dry-run attempted to stop MuMu.' }
         function Invoke-SetupInstall { param($Install) [pscustomobject]@{ instances_processed = 1; files_changed = 0; files_would_change = 3; registry_changed = 0; registry_would_change = 0 } }
-        function Invoke-RestoreInstall { param($Install) [pscustomobject]@{ files_restored = 3; registry_restored = 0 } }
+        function Invoke-RestoreInstall { param($Install) [pscustomobject]@{ files_restored = 0; backups_found = 3; files_would_restore = 3; registry_restored = 0 } }
         function Write-JsonResult { param($Value) }
         Assert-True ((Invoke-Main Setup --dry-run --json) -eq 0) 'Setup dry-run failed.'
         Assert-True ((Invoke-Main Restore --dry-run --json) -eq 0) 'Restore dry-run failed.'
@@ -166,13 +174,14 @@ try {
         $configs = Join-Path $testRoot 'restore\vms\MuMuPlayer-12.0-0\configs'
         New-Item -ItemType Directory -Path $configs -Force | Out-Null
         [IO.File]::WriteAllText((Join-Path $configs 'customer_config.json'), 'changed')
-        [IO.File]::WriteAllText((Join-Path $configs 'customer_config.json.bak'), 'original')
+        [IO.File]::WriteAllText((Join-Path $configs 'customer_config.json.bak'), $json)
         [IO.File]::WriteAllText((Join-Path $configs 'unrelated.json'), 'keep')
         [IO.File]::WriteAllText((Join-Path $configs 'unrelated.json.bak'), 'foreign backup')
-        function Restore-UserConfigBackups { param($Install) }
-        function Restore-ApkAssociation { param($Install) [pscustomobject]@{ restored = 0 } }
-        $restore = Invoke-RestoreInstall -Install ([pscustomobject]@{ vms_path = (Join-Path $testRoot 'restore\vms') })
-        Assert-True ($restore.files_restored -eq 1 -and [IO.File]::ReadAllText((Join-Path $configs 'customer_config.json')) -eq 'original') 'Managed backup was not restored.'
+        $script:Options.UserDataRoot = "$testRoot\user"
+        $script:Options.ClassesRoot = 'HKCU:\Software\' + [IO.Path]::GetFileName($testRoot)
+        $script:Editions = @{ chinese = @{UserConfigFolder = 'MuMuPlayer'} }
+        $restore = Invoke-RestoreInstall -Install ([pscustomobject]@{ edition='chinese'; vms_path = (Join-Path $testRoot 'restore\vms') })
+        Assert-True ($restore.files_restored -eq 1 -and [IO.File]::ReadAllText((Join-Path $configs 'customer_config.json')) -ceq $json) 'Managed backup was not restored.'
         Assert-True ([IO.File]::ReadAllText((Join-Path $configs 'unrelated.json')) -eq 'keep') 'Restore copied an unrelated backup.'
     }
 
@@ -198,29 +207,21 @@ try {
         [IO.File]::WriteAllText($output, 'original installer')
         [IO.File]::WriteAllText($metadata, 'original metadata')
         $script:FailTransfer = $false
-        function Invoke-WebRequest {
-            param($Uri, $Headers, $OutFile, [switch]$UseBasicParsing, $TimeoutSec)
-            [IO.File]::WriteAllText($OutFile, 'replacement')
+        function Receive-Installer {
+            param($Info, $Path)
+            [IO.File]::WriteAllText($Path, 'replacement')
             if ($script:FailTransfer) { throw 'Simulated interrupted download.' }
         }
-        $info = [pscustomobject]@{ content_length = 12; final_url = 'https://example.invalid/installer.exe'; final_md5_hex = '' }
-        foreach ($failure in @('size', 'hash', 'transfer')) {
-            if ($failure -eq 'hash') { $info.content_length = 11; $info.final_md5_hex = '00000000000000000000000000000000' }
-            if ($failure -eq 'transfer') { $script:FailTransfer = $true }
+        $info = [pscustomobject]@{ content_length = 12; final_url = 'https://a11.gdl.netease.com/test.exe'; final_md5_hex = '0' * 32 }
+        foreach ($failure in @('size','format','transfer','alias')) {
+            if ($failure -eq 'format') { $info.content_length = 11 }
+            $script:FailTransfer = $failure -eq 'transfer'
+            $target = if ($failure -eq 'alias') { $output } else { $metadata }
             $refused = $false
-            try { Save-MuMuInstaller -Info $info -OutputPath $output -MetadataPath $metadata | Out-Null } catch { $refused = $true }
+            try { Save-MuMuInstaller -Info $info -OutputPath $output -MetadataPath $target | Out-Null } catch { $refused = $true }
             Assert-True ($refused -and [IO.File]::ReadAllText($output) -eq 'original installer' -and [IO.File]::ReadAllText($metadata) -eq 'original metadata') "Failed $failure verification overwrote an existing download."
-            Assert-True (@(Get-ChildItem -LiteralPath $testRoot -Filter '*.download').Count -eq 0) 'A failed download left temporary data.'
+            Assert-True (@(Get-ChildItem -LiteralPath $testRoot -Filter '*.download.exe').Count -eq 0) 'A failed download left temporary data.'
         }
-        $script:FailTransfer = $false
-        $info.content_length = 11
-        $info.final_md5_hex = ''
-        $saved = Save-MuMuInstaller -Info $info -OutputPath $output -MetadataPath $metadata
-        Assert-True ([IO.File]::ReadAllText($output) -eq 'replacement' -and $saved.content_length -eq 11) 'Validated download did not replace the existing installer.'
-        Assert-True ([IO.File]::ReadAllText($metadata) -match 'MD5=') 'Validated download metadata was not saved.'
-        $refused = $false
-        try { Save-MuMuInstaller -Info $info -OutputPath $output -MetadataPath $output | Out-Null } catch { $refused = $true }
-        Assert-True ($refused -and [IO.File]::ReadAllText($output) -eq 'replacement') 'Metadata was allowed to overwrite the installer.'
     }
 
     & {
@@ -274,11 +275,13 @@ try {
         $script:GuestOutput = @('__MUMU_MAGISK_SYSTEM_MODE_OK__')
         Assert-True (Test-SystemModeRunning -Context $context) 'A confirmed system-mode check was rejected.'
 
+        $script:GuestOutput = @('__MUMU_MAGISK_SYSTEM_MODE_OK__','unexpected')
+        Assert-True (-not (Test-SystemModeRunning -Context $context)) 'Ambiguous System Mode output was accepted.'
         $script:Samples = 0
         function Invoke-RootShell {
             param($Context, $Command, $Phase)
             $script:Samples++
-            if ($script:Samples -eq 2) { return 'unreadable' }
+            if ($script:Samples -eq 2) { return @('0','1') }
             if ($script:Samples -gt 5) { throw 'Daemon sampling did not finish.' }
             return '1'
         }
@@ -287,7 +290,7 @@ try {
         Assert-True ($script:Samples -eq 5) 'Invalid daemon output reused a previous successful sample.'
 
         $native = Invoke-NativeCommand -FilePath (Get-WindowsPowerShellPath) -Arguments @('-NoProfile', '-Command', '[Console]::Out.WriteLine("out"); [Console]::Error.WriteLine("err"); exit 7') -AllowFailure
-        Assert-True ($native.ExitCode -eq 7 -and $native.Output -contains 'out' -and $native.Output -contains 'err') 'Native command lost output or the exit code.'
+        Assert-True ($native.ExitCode -eq 7 -and $native.Output.Count -eq 1 -and $native.Text -ceq 'out' -and $native.ErrorText -ceq 'err') 'Native command lost output or the exit code.'
         $timeout = Invoke-NativeCommand -FilePath (Get-WindowsPowerShellPath) -Arguments @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -TimeoutSeconds 1 -AllowFailure
         Assert-True ($timeout.TimedOut -and $timeout.ExitCode -eq 124) 'Native command timeout did not terminate the child.'
     }
@@ -334,9 +337,14 @@ try {
         Assert-True (-not (Test-KitsuneShellAuthorization -Context $context)) 'Vendor root was accepted as Magisk authorization.'
         $script:SuIdentity = 'uid=0(root) gid=0(root) context=u:r:magisk:s0'
         Assert-True (Test-KitsuneShellAuthorization -Context $context) 'Actual Android Shell Magisk root was rejected.'
+        $script:SuIdentity += "`nuid=2000(shell)"
+        Assert-True (-not (Test-KitsuneShellAuthorization -Context $context)) 'Conflicting identities were accepted.'
+        $script:SuIdentity = 'uid=0(root) gid=0(root) context=u:r:magisk:s0'
         $script:SuExit = 13
         Assert-True (-not (Test-KitsuneShellAuthorization -Context $context)) 'A denied su request was accepted.'
 
+        $script:ShellLines = @('versionCode=31000','versionName=31.0-kitsune','versionCode=999')
+        Assert-True (-not (Get-KitsunePackageInfo $context).Installed) 'Conflicting installed package versions were accepted.'
         $script:AppLaunches = 0
         function Invoke-Manager { param($Context, $Arguments, $Description) }
         function Launch-Kitsune { param($Context) $script:AppLaunches++ }
@@ -361,6 +369,9 @@ try {
         function Assert-ExactKitsuneApk { return 'fixture.apk' }
         function New-Context { [pscustomobject]@{ Instance = '7' } }
         function Get-InstanceInfo { param($Context) [pscustomobject]@{ is_android_started = $false } }
+        function Assert-Android12Guest { $script:Events += 'sdk' }
+        function Assert-ManagerIdentity { $script:Events += 'identity' }
+        function Get-InstanceSettings { [pscustomobject]@{ root_permission='false'; system_disk_readonly='true' } }
         function Invoke-BasePathRepair { $script:Events += 'repair' }
         function Start-Instance { param($Context) $script:Events += 'start' }
         function Stop-Instance { param($Context) $script:Events += 'stop' }
@@ -376,6 +387,10 @@ try {
             param($Context, $Command)
             if ($Command -match ' prepare ') {
                 $script:Events += 'prepare'
+                if ($script:FailDaemonOnce) {
+                    $script:FailDaemonOnce = $false
+                    throw 'SANITIZE_REFUSED: MuMu vendor root daemon did not start'
+                }
                 return 'SANITIZE_OK mode=prepare recovery=/data/local/tmp/mumu-magisk-vendor-backup'
             }
             if ($Command -match ' init-only$') {
@@ -386,13 +401,18 @@ try {
         }
         function Install-KitsuneApk { param($Context) $script:Events += 'apk' }
         function Ensure-KitsuneAppRoot { param($Context) $script:Events += 'app-root' }
-        Invoke-Prepare
-        Assert-True (($script:Events -join ',') -eq 'repair,start,inspect,stop,repair,root=True,start,push,prepare,apk,app-root') 'Preparation disabled vendor root early or omitted verified app root.'
+        [void](Invoke-Prepare)
+        Assert-True (($script:Events -join ',') -eq 'repair,start,sdk,inspect,stop,identity,root=True,start,sdk,inspect,push,prepare,apk,app-root') 'Preparation disabled vendor root early or omitted verified app root.'
+        $script:Events = @()
+        $script:FailDaemonOnce = $true
+        function Invoke-ColdBoot { $script:Events += 'cold' }
+        [void](Invoke-Prepare)
+        Assert-True (($script:Events -join ',') -eq 'repair,start,sdk,inspect,stop,identity,root=True,start,sdk,inspect,push,prepare,identity,cold,sdk,inspect,push,prepare,apk,app-root') 'A failed daemon was retried without revalidating the guest.'
         $script:Events = @()
         $script:ExistingInstall = $true
         $refused = $false
         try { Invoke-Prepare } catch { $refused = $true }
-        Assert-True ($refused -and ($script:Events -join ',') -eq 'repair,start,inspect') 'Preparation changed root settings on an existing installation.'
+        Assert-True ($refused -and ($script:Events -join ',') -eq 'repair,start,sdk,inspect') 'Preparation changed root settings on an existing installation.'
 
         function Assert-SystemInstallComplete {
             param($Context)
@@ -404,12 +424,12 @@ try {
         function Invoke-QualificationBoots { param($Context) $script:Events += 'qualify' }
         $script:Events = @()
         Invoke-Finalize
-        Assert-True (($script:Events -join ',') -eq 'start,push,gate,disable-daemon,shell-grant,stop,root=False,qualify') 'Finalization disabled vendor root before verifying the system install and Shell grant.'
+        Assert-True (($script:Events -join ',') -eq 'start,sdk,push,gate,disable-daemon,shell-grant,stop,root=False,qualify') 'Finalization disabled vendor root before verifying the system install and Shell grant.'
         $script:Events = @()
         $script:GatePasses = $false
         $refused = $false
         try { Invoke-Finalize } catch { $refused = $true }
-        Assert-True ($refused -and ($script:Events -join ',') -eq 'start,push,gate,app') 'A failed install gate disabled the vendor daemon.'
+        Assert-True ($refused -and ($script:Events -join ',') -eq 'start,sdk,push,gate,app') 'A failed install gate disabled the vendor daemon.'
     }
 
     $emptyRegistry = 'Registry::HKEY_CURRENT_USER\Software\mumu-correctness-no-install-' + [Guid]::NewGuid().ToString('N')
@@ -434,6 +454,12 @@ try {
             }
             $help = Invoke-Launcher -Path $launcherPath -Arguments '--help'
             Assert-True ($help.ExitCode -eq 0 -and $help.Text -match 'Usage:') "Downloaded helper or special-character path failed for $launcher`: $($help.Text)"
+            if ($launcher -ne 'Kitsune.bat') {
+                $absent = Join-Path $launcherRoot ('missing ' + [char]0x6D4B + [char]0x8BD5)
+                $failureJson = Invoke-Launcher -Path $launcherPath -Arguments ('--dry-run --json --install-root "' + $absent + '"')
+                $parsedError = $failureJson.Text | ConvertFrom-Json
+                Assert-True ($failureJson.ExitCode -eq 1 -and $parsedError.error.Contains($absent)) 'Launcher corrupted machine output or a Unicode argument.'
+            }
             if ($launcher -eq 'Kitsune.bat') {
                 $invalidApk = Invoke-Launcher -Path $launcherPath -Arguments ('prepare --install-root "' + (Join-Path $launcherRoot 'missing-install') + '"')
                 Assert-True ($invalidApk.ExitCode -eq 1 -and $invalidApk.Text -match 'Wrong Kitsune APK') 'The actual Kitsune launcher could not run its hash preflight (check inherited PowerShell module paths).'

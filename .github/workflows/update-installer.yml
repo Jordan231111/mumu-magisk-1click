@@ -62,11 +62,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not configure git author.' }
           git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
           if ($LASTEXITCODE -ne 0) { throw 'Could not configure git email.' }
+          # Tests must not leave any changes to tracked source files. Recheck
+          # the exact bytes immediately before staging the two allowed paths.
+          git diff --quiet HEAD -- . ':(exclude)MuMuInstaller_Global.exe' ':(exclude)installer-url.txt'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected tracked changes after tests.' }
+          powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Update-MuMuInstaller.ps1 -VerifyOnly
+          if ($LASTEXITCODE -ne 0) { throw 'Final checkout verification failed.' }
           git add -- MuMuInstaller_Global.exe installer-url.txt
           if ($LASTEXITCODE -ne 0) { throw 'Could not stage installer update.' }
           git diff --cached --quiet
           if ($LASTEXITCODE -ne 1) { throw 'Expected exactly an installer or metadata change to commit.' }
-          git commit -m "Update Global MuMu download for $env:UPSTREAM_VERSION"
+          git commit -m "Update Global MuMu download for $env:UPSTREAM_VERSION" -- MuMuInstaller_Global.exe installer-url.txt
           if ($LASTEXITCODE -ne 0) { throw 'Could not commit installer update.' }
           git push origin "HEAD:refs/heads/$env:DEFAULT_BRANCH"
           if ($LASTEXITCODE -ne 0) {

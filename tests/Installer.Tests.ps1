@@ -23,11 +23,21 @@ function New-InstallerFixture {
     param([string]$Directory, [string]$Content, [string]$Version)
     [void][IO.Directory]::CreateDirectory($Directory)
     $binary = Join-Path $Directory 'MuMuInstaller_Global.exe'
-    [IO.File]::WriteAllBytes($binary, [Text.Encoding]::ASCII.GetBytes($Content))
-    $md5 = (Get-FileHash -LiteralPath $binary -Algorithm MD5).Hash.ToLowerInvariant()
-    $sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
-    $metadata = "ArtifactType=WindowsBootstrap`nMetadataVersion=$Version`nContentLength=$((Get-Item -LiteralPath $binary).Length)`nMD5=$md5`nSHA256=$sha256`n"
-    [IO.File]::WriteAllText((Join-Path $Directory 'installer-url.txt'), $metadata)
+    $bytes = [Text.Encoding]::ASCII.GetBytes($Content)
+    if ($Content.StartsWith('MZ')) {
+        $header = [byte[]]::new(128)
+        $header[0]=77; $header[1]=90; $header[60]=64
+        $header[64]=80; $header[65]=69; $header[68]=76; $header[69]=1
+        $header[86]=2; $header[88]=11; $header[89]=1
+        $bytes = $header + $bytes
+    }
+    [IO.File]::WriteAllBytes($binary,$bytes)
+    $script:Release = [pscustomobject]@{
+        final_url='https://a11.gdl.netease.com/test.exe'; metadata_version=$Version; metadata_update_time_utc='2026-01-02 00:00:00Z'
+        final_md5_hex=(Get-FileHash -LiteralPath $binary -Algorithm MD5).Hash.ToLowerInvariant()
+        content_length=$bytes.Length; download_api='https://api.mumuplayer.com/api/dl/win?channel=gw-win-download'
+    }
+    $script:CandidateHash = (Get-FileHash -LiteralPath $binary).Hash
 }
 
 try {
@@ -53,7 +63,8 @@ try {
         $script:Checksum = '0123456789abcdef0123456789abcdef'
         $script:HeadCalls = 0
         function Invoke-RestMethod {
-            param($Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec)
+            param($Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec, $MaximumRedirection)
+            Assert-True ($PSBoundParameters.ContainsKey('MaximumRedirection') -and $MaximumRedirection -eq 0) 'Metadata redirects were enabled.'
             [pscustomobject]@{ data = @([pscustomobject]@{ platform = 'win'; version = '6.8.5'; update_time = 1791883201 }) }
         }
         function Invoke-HeadRequest {
@@ -87,10 +98,13 @@ try {
     }
 
     & {
+        . $configDefinitions
         . $updateDefinitions
+        $script:Options = @{ Json=$true }
         $destination = Join-Path $testRoot 'repository [literal paths]'
         $candidate = Join-Path $testRoot 'candidate'
         New-InstallerFixture -Directory $destination -Content 'MZoriginal' -Version '6.8.0'
+        [IO.File]::WriteAllText((Join-Path $destination 'installer-url.txt'),'original metadata')
         New-InstallerFixture -Directory $candidate -Content 'MZreplacement' -Version '6.8.5'
         $binary = Join-Path $destination 'MuMuInstaller_Global.exe'
         $metadataPath = Join-Path $destination 'installer-url.txt'
@@ -105,15 +119,17 @@ try {
             param($LiteralPath)
             [pscustomobject]@{ Status = $script:SignatureStatus; SignerCertificate = [pscustomobject]@{ Subject = $script:Signer } }
         }
-        function Invoke-InstallerDownload {
-            param($Root, $StageDirectory)
+        function Resolve-MuMuDownload { $script:Release }
+        function Receive-Installer {
+            param($Info, $Path)
             $script:Downloads++
-            Copy-Item -LiteralPath (Join-Path $candidate 'MuMuInstaller_Global.exe') -Destination $StageDirectory
+            [IO.File]::Copy((Join-Path $candidate 'MuMuInstaller_Global.exe'),$Path)
             if ($script:DownloadFailure) { throw 'Simulated interrupted download.' }
-            Copy-Item -LiteralPath (Join-Path $candidate 'installer-url.txt') -Destination $StageDirectory
-            if ($script:CorruptDownload) { [IO.File]::WriteAllText((Join-Path $StageDirectory 'MuMuInstaller_Global.exe'), 'MZcorruption!') }
-            $metadata = Read-InstallerMetadata -Path (Join-Path $candidate 'installer-url.txt')
-            [pscustomobject]@{ sha256 = $metadata.SHA256; metadata_version = $metadata.MetadataVersion }
+            if ($script:CorruptDownload) {
+                $bytes = [IO.File]::ReadAllBytes($Path)
+                $bytes[-1] = 1
+                [IO.File]::WriteAllBytes($Path,$bytes)
+            }
         }
         foreach ($failure in @('network', 'corruption', 'signature', 'publisher')) {
             $script:DownloadFailure = $failure -eq 'network'
@@ -130,12 +146,14 @@ try {
         $script:CorruptDownload = $false
         $script:SignatureStatus = 'Valid'
         $script:Signer = 'CN=NetEase, O=Netease Interactive Entertainment Pte. Ltd., C=SG'
+        $goodHash = $script:CandidateHash
         $result = Update-MuMuInstaller -Root $destination
-        Assert-True ($result.changed -and $result.binary_changed -and $result.metadata_changed -and [IO.File]::ReadAllText($binary) -eq 'MZreplacement') 'A complete new installer was not published.'
+        Assert-True ($result.changed -and $result.binary_changed -and $result.metadata_changed -and (Get-FileHash -LiteralPath $binary).Hash -eq $goodHash) 'A complete new installer was not published.'
         $result = Update-MuMuInstaller -Root $destination
         Assert-True (-not $result.changed -and -not $result.binary_changed -and -not $result.metadata_changed) 'Identical upstream bytes caused a repeat update.'
+        $lock = [IO.File]::Open($binary, 'Open', 'Read', 'Read')
         New-InstallerFixture -Directory $candidate -Content 'MZreplacement' -Version '6.8.6'
-        $result = Update-MuMuInstaller -Root $destination
+        try { $result = Update-MuMuInstaller -Root $destination } finally { $lock.Dispose() }
         Assert-True ($result.changed -and -not $result.binary_changed -and $result.metadata_changed -and $result.version -eq '6.8.6') 'A player release with unchanged bootstrap bytes was missed.'
         $downloadsBeforeVerify = $script:Downloads
         $result = Update-MuMuInstaller -Root $destination -VerifyOnly
@@ -152,17 +170,45 @@ try {
         New-InstallerFixture -Directory $candidate -Content '<html>error</html>' -Version '6.8.7'
         $refused = $false
         try { Update-MuMuInstaller -Root $destination | Out-Null } catch { $refused = $_.Exception.Message -match 'Windows executable' }
-        Assert-True ($refused -and [IO.File]::ReadAllText($binary) -eq 'MZreplacement') 'An HTML response replaced the Windows EXE.'
+        Assert-True ($refused -and (Get-FileHash -LiteralPath $binary).Hash -eq $goodHash) 'An HTML response replaced the Windows EXE.'
 
         # Hold the metadata open: publishing the second file must fail and roll
         # back the already-replaced EXE, preserving the previous matching pair.
-        $stage = Join-Path $testRoot 'transaction-stage'
-        New-InstallerFixture -Directory $stage -Content 'MZtransaction' -Version '6.8.8'
+        New-InstallerFixture -Directory $candidate -Content 'MZtransaction' -Version '6.8.8'
         $beforeMetadata = [IO.File]::ReadAllText($metadataPath)
-        $lock = [IO.File]::Open($metadataPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        foreach ($direct in @($true,$false)) {
+            $lock = [IO.File]::Open($metadataPath, 'Open', 'Read', 'Read')
+            $refused = $false
+            try {
+                if ($direct) { Save-MuMuInstaller $script:Release $binary $metadataPath | Out-Null }
+                else { Update-MuMuInstaller -Root $destination | Out-Null }
+            } catch { $refused = $true } finally { $lock.Dispose() }
+            Assert-True ($refused -and (Get-FileHash -LiteralPath $binary).Hash -eq $goodHash -and [IO.File]::ReadAllText($metadataPath) -eq $beforeMetadata) 'Failed publication left a mismatched installer pair.'
+            Assert-True (@(Get-ChildItem -LiteralPath $destination -Force).Count -eq 2) 'Installer staging files leaked.'
+        }
+        # Simulate a rollback failure on the first file. A subsequent retry
+        # must not consume that independent recovery copy.
+        $script:BinaryLock = $null
+        $script:Count = 0
+        $check = ${function:Assert-FileUnchanged}
+        function Assert-FileUnchanged {
+            param($Item)
+            & $check $Item
+            $script:Count++
+            if ($script:Count -eq 4) {
+                $script:BinaryLock = [IO.File]::Open($binary, 'Open', 'Read', 'Read')
+                throw 'Injected failure after EXE replacement.'
+            }
+        }
         $refused = $false
-        try { Publish-InstallerFiles -StageDirectory $stage -DestinationDirectory $destination } catch { $refused = $true } finally { $lock.Dispose() }
-        Assert-True ($refused -and [IO.File]::ReadAllText($binary) -eq 'MZreplacement' -and [IO.File]::ReadAllText($metadataPath) -eq $beforeMetadata) 'A failed metadata replacement left a mismatched installer pair.'
+        try { Update-MuMuInstaller -Root $destination | Out-Null } catch { $refused=$true }
+        finally { if ($script:BinaryLock) { $script:BinaryLock.Dispose() } }
+        $backups = @(Get-ChildItem -LiteralPath $destination -Filter '*.backup')
+        Assert-True ($refused -and $backups.Count -eq 1 -and (Get-FileHash -LiteralPath $backups[0].FullName).Hash -eq $goodHash) 'Failed rollback lost original installer.'
+        $script:Release.metadata_version = "6.8.9`nMD5=injected"
+        $refused = $false
+        try { Update-MuMuInstaller -Root $destination | Out-Null } catch { $refused = $true }
+        Assert-True $refused 'Embedded newline accepted in release metadata.'
     }
     Write-Host "Installer regression tests passed ($script:Assertions assertions)."
 } finally {

@@ -14,7 +14,7 @@ $script:ExpectedApkSha256 = 'fac319d2de262fcfff1684e13e1a5c61c486d2a773a7a8ffcfd
 $script:ExpectedVersionCode = '31000'
 $script:ExpectedVersionName = '31.0-kitsune'
 $script:PackageName = 'io.github.huskydg.magisk'
-$script:RemoteSanitizer = '/data/local/tmp/mumu-magisk-guest-sanitize.sh'
+$script:RemoteSanitizer = '/data/local/tmp/mumu-magisk-' + [guid]::NewGuid().ToString('N') + '.sh'
 $script:ScriptDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:RepositoryRoot = Split-Path -Parent $script:ScriptDirectory
 $script:ConfigHelper = Join-Path $script:ScriptDirectory 'MuMuConfig.ps1'
@@ -22,8 +22,18 @@ $script:DefaultApk = Join-Path $script:RepositoryRoot 'Tools\app-release.apk'
 $script:DefaultGuestScript = Join-Path $script:ScriptDirectory 'mumu-guest-sanitize.sh'
 
 function Read-Arguments {
+    $seen = @{}
+    $help = $false
     for ($i = 0; $i -lt $args.Count; $i++) {
         $argument = [string]$args[$i]
+        $option = ([string]$args[$i]).TrimStart('-').ToLowerInvariant()
+        if (-not ([string]$args[$i]).StartsWith('-')) { $option = 'action' }
+        if ($seen[$option]) { throw "Duplicate argument: $option" }
+        $seen[$option] = $true
+        if ($option -in @('edition','install-root','registry-root','user-data-root','classes-root','output','metadata','instance','boots','apk','guest-script') -and
+            ($i + 1 -ge $args.Count -or [string]::IsNullOrWhiteSpace([string]$args[$i + 1]) -or [string]$args[$i + 1] -match '^-')) {
+            throw "Missing value for --$option."
+        }
         switch -Regex ($argument) {
             '^-{1,2}action$' {
                 if ($i + 1 -ge $args.Count) { throw 'Missing value for action.' }
@@ -64,11 +74,12 @@ function Read-Arguments {
             '^-{1,2}boots$' {
                 if ($i + 1 -ge $args.Count) { throw 'Missing value for boots.' }
                 $i++
+                if ([string]$args[$i] -notmatch '\A[1-5]\z') { throw '--boots must be between 1 and 5.' }
                 $script:Options.Boots = [int]$args[$i]
                 continue
             }
             '^-{1,2}help$' {
-                $script:Options.Action = 'Help'
+                $help = $true
                 continue
             }
             default {
@@ -78,6 +89,7 @@ function Read-Arguments {
         }
     }
 
+    if ($help) { $script:Options.Action = 'Help' }
     $script:Options.Action = ([string]$script:Options.Action).ToLowerInvariant()
     switch ($script:Options.Edition) {
         'g' { $script:Options.Edition = 'global' }
@@ -87,7 +99,7 @@ function Read-Arguments {
         throw "Invalid edition '$($script:Options.Edition)'. Use auto, global, or chinese."
     }
     if (-not [string]::IsNullOrWhiteSpace([string]$script:Options.Instance) -and
-        [string]$script:Options.Instance -notmatch '^\d+$') {
+        ([string]$script:Options.Instance -notmatch '\A(?:0|[1-9][0-9]{0,9})\z' -or [long]$script:Options.Instance -gt [int]::MaxValue)) {
         throw '--instance must be a numeric MuMu instance index.'
     }
     if ($script:Options.Boots -lt 1 -or $script:Options.Boots -gt 5) {
@@ -95,6 +107,7 @@ function Read-Arguments {
     }
     if (-not $script:Options.ApkPath) { $script:Options.ApkPath = $script:DefaultApk }
     if (-not $script:Options.GuestScript) { $script:Options.GuestScript = $script:DefaultGuestScript }
+    if ($script:Options.Action -ne 'help' -and -not [IO.File]::Exists($script:Options.GuestScript)) { throw "Missing guest script: $($script:Options.GuestScript)" }
 }
 
 function Write-Step {
@@ -127,32 +140,41 @@ function ConvertTo-WindowsProcessArgument {
     return '"' + $escaped + '"'
 }
 
-function Stop-NativeProcessTree {
-    param([Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process)
+function Get-ClockMs {
+    return [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency)
+}
 
-    $rootId = $Process.Id
+function Wait-UntilNextProbe {
+    param([long]$Deadline, [int]$Milliseconds)
+    $remaining = $Deadline - (Get-ClockMs)
+    if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Min($remaining, [long]$Milliseconds)) }
+}
+
+function Stop-NativeProcessTree {
+    param([Diagnostics.Process]$Process)
+    if ($Process.HasExited) { return }
+    # Do not enumerate and kill arbitrary descendants of a stale PID. The
+    # PowerShell 7 runtime has native tree support. On 5.1 only reap verified
+    # children created after this still-live command, never a player or VM.
     try {
-        $snapshot = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
-        $descendants = New-Object System.Collections.Generic.List[int]
-        $frontier = New-Object System.Collections.Generic.Queue[int]
-        $frontier.Enqueue($rootId)
-        while ($frontier.Count -gt 0) {
-            $parentId = $frontier.Dequeue()
-            foreach ($child in $snapshot | Where-Object { [int]$_.ParentProcessId -eq $parentId }) {
-                $childId = [int]$child.ProcessId
-                if (-not $descendants.Contains($childId)) {
-                    $descendants.Add($childId)
-                    $frontier.Enqueue($childId)
-                }
-            }
+        if ($PSVersionTable.PSVersion.Major -ge 7 -and $Process.ProcessName -ne 'MuMuManager') {
+            $Process.Kill($true)
+            return
         }
-        for ($i = $descendants.Count - 1; $i -ge 0; $i--) {
-            Stop-Process -Id $descendants[$i] -Force -ErrorAction SilentlyContinue
+        $start = $Process.StartTime
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Process.Id)" -Property ProcessId,CreationDate,Name,CommandLine -OperationTimeoutSec 1 -ErrorAction Stop
+        foreach ($child in $children) {
+            if ($Process.HasExited -or -not $child.CreationDate -or $child.CreationDate -lt $start -or
+                $child.Name -match '^(MuMuNxDevice|MuMuVMMHeadless|MuMuNxMain)\.exe$' -or
+                ($child.Name -eq 'adb.exe' -and (-not $child.CommandLine -or $child.CommandLine -match '\bfork-server\b'))) { continue }
+            $handle = Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue
+            if (-not $handle) { continue }
+            try {
+                if ([math]::Abs(($handle.StartTime - $child.CreationDate).TotalMilliseconds) -lt 1) { $handle.Kill() }
+            } finally { $handle.Dispose() }
         }
-    } catch {
-        # The wrapper process is still terminated below even if CIM is unavailable.
-    }
-    try { if (-not $Process.HasExited) { $Process.Kill() } } catch { }
+    } catch { Write-Verbose "Child cleanup unavailable: $_" }
+    if (-not $Process.HasExited) { $Process.Kill() }
 }
 
 function Invoke-NativeCommand {
@@ -160,75 +182,64 @@ function Invoke-NativeCommand {
         [Parameter(Mandatory = $true)][string]$FilePath,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
         [string]$Description = $FilePath,
-        [ValidateRange(1, 600)][int]$TimeoutSeconds = 45,
+        [ValidateRange(1,600)][int]$TimeoutSeconds = 45,
+        [long]$Deadline,
         [switch]$AllowFailure,
         [switch]$ShowOutput
     )
-
-    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
-        throw "Executable was not found: $FilePath"
-    }
-
-    $argumentLine = (@($Arguments | ForEach-Object {
-        ConvertTo-WindowsProcessArgument -Value ([string]$_)
-    }) -join ' ')
-    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = $FilePath
-    $startInfo.Arguments = $argumentLine
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $process = New-Object System.Diagnostics.Process
-    $process.StartInfo = $startInfo
-
-    $timedOut = $false
+    if (-not [IO.File]::Exists($FilePath)) { throw "Executable was not found: $FilePath" }
+    $end = (Get-ClockMs) + $TimeoutSeconds * 1000
+    if ($Deadline -and $Deadline -lt $end) { $end = $Deadline }
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $FilePath
+    $start.Arguments = @(foreach ($value in $Arguments) { ConvertTo-WindowsProcessArgument $value }) -join ' '
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    $started = $false
+    $timedOut = $true
+    $stdout = $stderr = ''
+    $code = 124
     try {
-        if (-not $process.Start()) { throw "$Description did not start." }
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            $timedOut = $true
-            Stop-NativeProcessTree -Process $process
-            [void]$process.WaitForExit(5000)
-        } else {
-            $process.WaitForExit()
+        if ((Get-ClockMs) -lt $end) {
+            $started = $process.Start()
+            if (-not $started) { throw "$Description did not start." }
+            $outTask = $process.StandardOutput.ReadToEndAsync()
+            $errTask = $process.StandardError.ReadToEndAsync()
+            $remaining = [int][Math]::Max(0L, $end - (Get-ClockMs))
+            if ($process.WaitForExit($remaining)) {
+                $remaining = [int][Math]::Max(0L, $end - (Get-ClockMs))
+                if ([Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask,$errTask),$remaining)) {
+                    $timedOut = $false
+                    $code = $process.ExitCode
+                }
+            }
+            if ($outTask.IsCompleted -and -not $outTask.IsFaulted) { $stdout = $outTask.Result.TrimEnd([char[]]@(13,10)) }
+            if ($errTask.IsCompleted -and -not $errTask.IsFaulted) { $stderr = $errTask.Result.TrimEnd([char[]]@(13,10)) }
         }
-
-        $stdoutText = ''
-        $stderrText = ''
-        try { if ($stdoutTask.Wait(5000)) { $stdoutText = [string]$stdoutTask.Result } } catch { }
-        try { if ($stderrTask.Wait(5000)) { $stderrText = [string]$stderrTask.Result } } catch { }
-        $combinedText = (($stdoutText.TrimEnd("`r", "`n"), $stderrText.TrimEnd("`r", "`n")) |
-            Where-Object { -not [string]::IsNullOrEmpty($_) }) -join "`n"
-        $output = if ([string]::IsNullOrEmpty($combinedText)) {
-            @()
-        } else {
-            @([regex]::Split($combinedText, '\r?\n'))
-        }
-        $exitCode = if ($timedOut) { 124 } else { $process.ExitCode }
     } finally {
-        $process.Dispose()
+        try {
+            if ($started -and -not $process.HasExited) { Stop-NativeProcessTree $process }
+        } finally { $process.Dispose() }
     }
-
+    $lines = @()
+    if ($stdout.Length) { $lines = [regex]::Split($stdout,'\r?\n') }
     if ($ShowOutput) {
-        foreach ($line in $output) { Write-Host $line }
+        if ($stdout) { Write-Host $stdout }
+        if ($stderr) { [Console]::Error.WriteLine($stderr) }
     }
-    if ($timedOut -and -not $AllowFailure) {
-        throw "$Description timed out after $TimeoutSeconds seconds; its exact process tree was stopped."
+    if (-not $AllowFailure) {
+        if ($timedOut) { throw "$Description timed out within the $TimeoutSeconds second command limit or operation deadline." }
+        if ($code -ne 0) { throw "$Description failed (exit $code). $stdout $stderr" }
     }
-    if ($exitCode -ne 0 -and -not $AllowFailure) {
-        $details = ($output -join [Environment]::NewLine).Trim()
-        if ([string]::IsNullOrWhiteSpace($details)) { $details = "exit code $exitCode" }
-        throw "$Description failed: $details"
-    }
+    return [pscustomobject]@{ ExitCode=$code; Output=$lines; Text=$stdout.Trim(); ErrorText=$stderr.Trim(); TimedOut=$timedOut }
+}
 
-    return [pscustomobject]@{
-        ExitCode = $exitCode
-        Output   = $output
-        Text     = ($output -join "`n").Trim()
-        TimedOut = $timedOut
-    }
+function Test-CommandSuccess {
+    param($Result)
+    return ($null -ne $Result -and $Result.ExitCode -is [int] -and $Result.ExitCode -eq 0 -and -not $Result.TimedOut)
 }
 
 function Get-WindowsPowerShellPath {
@@ -237,38 +248,43 @@ function Get-WindowsPowerShellPath {
     return $path
 }
 
-function Invoke-ConfigHelperJson {
-    param(
-        [Parameter(Mandatory = $true)][string]$Action,
-        [switch]$NoKill
-    )
-
-    if (-not (Test-Path -LiteralPath $script:ConfigHelper -PathType Leaf)) {
-        throw "Required helper is missing: $script:ConfigHelper"
+function Invoke-ConfigHelper {
+    param([string]$Action,$Install)
+    if (-not [IO.File]::Exists($script:ConfigHelper)) { throw "Required helper is missing: $script:ConfigHelper" }
+    # Isolate the standalone CLI's functions and option state. No helper
+    # subprocess, console encoding conversion or second registry scan.
+    $helper = New-Module -ArgumentList $script:ConfigHelper -ScriptBlock {
+        param($Path)
+        . $Path
+        $script:Options.NoKill = $true
+        $script:Options.Json = $true
     }
-    $arguments = @(
-        '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', $script:ConfigHelper,
-        '-Action', $Action, '--edition', $script:Options.Edition, '--json'
-    )
-    if ($script:Options.InstallRoot) {
-        $arguments += @('--install-root', $script:Options.InstallRoot)
-    }
-    if ($NoKill) { $arguments += '--no-kill' }
-
-    $result = Invoke-NativeCommand -FilePath (Get-WindowsPowerShellPath) -Arguments $arguments -Description "MuMuConfig $Action"
-    try {
-        return ($result.Text | ConvertFrom-Json)
-    } catch {
-        throw "MuMuConfig $Action returned invalid JSON: $($result.Text)"
-    }
+    & $helper {
+        param($Action,$Edition,$Root,$Install)
+        if ($Action -eq 'FindInstall') {
+            $script:Options.InstallRoot = $Root
+            Find-MuMuInstall $Edition
+        } else { Repair-MuMuBaseImagePaths $Install }
+    } $Action $script:Options.Edition $script:Options.InstallRoot $Install
 }
 
 function Resolve-MuMuInstall {
-    $installs = @(Invoke-ConfigHelperJson -Action 'FindInstall' -NoKill)
+    $installs = @(Invoke-ConfigHelper 'FindInstall')
     if ($installs.Count -ne 1) {
-        throw "Expected exactly one MuMu install for edition '$($script:Options.Edition)', found $($installs.Count). Select --edition global or --edition chinese."
+        throw "Found $($installs.Count) MuMu installations for '$($script:Options.Edition)'. Specify --edition and --install-root."
     }
     return $installs[0]
+}
+
+function Get-VerifiedManagerPath {
+    param([string]$Path,[string]$Root)
+    $current = $Path
+    while ($current -and $current -ne $Root) {
+        if ([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint) { throw "Manager path contains a link: $current" }
+        $current = [IO.Path]::GetDirectoryName($current)
+    }
+    if ($current -ne $Root) { throw "Manager is outside $Root" }
+    return $Path
 }
 
 function Resolve-MuMuManager {
@@ -281,14 +297,19 @@ function Resolve-MuMuManager {
         (Join-Path $resolvedRoot 'MuMuManager.exe')
     )
     foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        if ([IO.File]::Exists($candidate)) { return Get-VerifiedManagerPath $candidate $resolvedRoot }
     }
 
-    $matches = @(Get-ChildItem -LiteralPath $resolvedRoot -Filter 'MuMuManager.exe' -File -Recurse -ErrorAction SilentlyContinue)
+    $matches = @(foreach ($engine in [IO.Directory]::GetDirectories($resolvedRoot,'nx_device')) {
+        foreach ($folder in [IO.Directory]::GetDirectories($engine)) {
+            $path = [IO.Path]::Combine($folder,'shell','MuMuManager.exe')
+            if ([IO.File]::Exists($path)) { [IO.FileInfo]::new($path) }
+        }
+    })
     if ($matches.Count -ne 1) {
         throw "Could not resolve one MuMuManager.exe below $resolvedRoot (found $($matches.Count))."
     }
-    return $matches[0].FullName
+    return Get-VerifiedManagerPath $matches[0].FullName $resolvedRoot
 }
 
 function Invoke-Manager {
@@ -297,147 +318,219 @@ function Invoke-Manager {
         [Parameter(Mandatory = $true)][string[]]$Arguments,
         [string]$Description = 'MuMuManager',
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 45,
+        [long]$Deadline,
         [switch]$AllowFailure,
         [switch]$ShowOutput
     )
-    return Invoke-NativeCommand -FilePath $Context.Manager -Arguments $Arguments -Description $Description -TimeoutSeconds $TimeoutSeconds -AllowFailure:$AllowFailure -ShowOutput:$ShowOutput
+    if ($Arguments[0] -eq 'adb' -and $Context.AdbTransport) {
+        $limit = (Get-ClockMs) + $TimeoutSeconds * 1000
+        if (-not $Deadline -or $Deadline -gt $limit) { $Deadline = $limit }
+        if ($Arguments.Count -ne 5 -or $Arguments[2] -cne $Context.Instance) { throw 'Unexpected ADB target.' }
+        $transport = $Context.AdbTransport
+        $command = $Arguments[4]
+        $adbArgs = @('-s',$transport.Serial)
+        if ($command -in @('get-state','root','unroot')) { $adbArgs += $command }
+        elseif ($command -cmatch '^shell ([a-zA-Z0-9_./ -]+)\z') { $adbArgs += @('shell',$Matches[1]) }
+        elseif ($command -cmatch '^push "([^"]+)" "([^"]+)"\z' -and $Matches[2] -ceq $script:RemoteSanitizer) {
+            $adbArgs += @('push',$Matches[1],$Matches[2])
+        } else { throw 'Unrecognized workflow ADB command.' }
+        if ($command -ne 'get-state') {
+            $proofEnd = (Get-ClockMs) + 10000
+            if ($Deadline -and $Deadline -lt $proofEnd) { $proofEnd = $Deadline }
+            do {
+                $proof = Invoke-NativeCommand $transport.Path @('-s',$transport.Serial,'shell','cat /proc/sys/kernel/random/boot_id') -TimeoutSeconds 3 -Deadline $proofEnd -AllowFailure
+                if (Test-CommandSuccess $proof) {
+                    if ($proof.Text -cne $transport.BootId) { throw 'ADB boot identity changed. Refusing a command on another guest.' }
+                    break
+                }
+                Wait-UntilNextProbe $proofEnd 300
+            } while ((Get-ClockMs) -lt $proofEnd)
+            if (-not (Test-CommandSuccess $proof)) {
+                $failure = "ADB boot identity not confirmed. Exit $($proof.ExitCode) $($proof.Text) $($proof.ErrorText)"
+                if ($AllowFailure) { return [pscustomobject]@{ ExitCode=1; TimedOut=$proof.TimedOut; Text=$failure; Output=@() } }
+                throw $failure
+            }
+        }
+        return Invoke-NativeCommand -FilePath $transport.Path -Arguments $adbArgs -Description $Description -TimeoutSeconds $TimeoutSeconds -Deadline $Deadline -AllowFailure:$AllowFailure -ShowOutput:$ShowOutput
+    }
+    return Invoke-NativeCommand -FilePath $Context.Manager -Arguments $Arguments -Description $Description -TimeoutSeconds $TimeoutSeconds -Deadline $Deadline -AllowFailure:$AllowFailure -ShowOutput:$ShowOutput
 }
 
 function Convert-ManagerJson {
     param($Result, [string]$Description)
-    try {
-        return ($Result.Text | ConvertFrom-Json)
-    } catch {
-        throw "$Description returned invalid JSON: $($Result.Text)"
+    if (-not (Test-CommandSuccess $Result) -or $Result.Text -notmatch '^\s*\{') {
+        throw "$Description failed or returned no object. $($Result.Text) $($Result.ErrorText)"
     }
+    try { $value = ConvertFrom-Json -InputObject $Result.Text }
+    catch { throw "$Description returned invalid JSON: $($Result.Text)" }
+    foreach ($field in 'errcode','error_code') {
+        if ($value.PSObject.Properties[$field] -and [string]$value.$field -cne '0') { throw "$Description failed. $($Result.Text)" }
+    }
+    return $value
 }
 
 function Get-MuMuProcessSnapshot {
-    $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'MuMuNxDevice.exe' OR Name = 'MuMuVMMHeadless.exe'" -ErrorAction SilentlyContinue)
+    param([long]$Deadline)
+    $seconds = 5
+    if ($Deadline) { $seconds = [int][Math]::Min(5.0, [Math]::Floor(($Deadline - (Get-ClockMs)) / 1000.0)) }
+    $processes = @()
+    $available = $false
+    if ($seconds -gt 0) {
+        try {
+            $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='MuMuNxDevice.exe' OR Name='MuMuVMMHeadless.exe'" -Property Name,ExecutablePath,CommandLine,ProcessId,CreationDate -OperationTimeoutSec $seconds -ErrorAction Stop)
+            $available = $true
+        } catch { Write-Verbose "Process metadata unavailable: $_" }
+    }
     return [pscustomobject]@{
-        Devices  = @($processes | Where-Object { $_.Name -eq 'MuMuNxDevice.exe' })
-        Headless = @($processes | Where-Object { $_.Name -eq 'MuMuVMMHeadless.exe' })
+        Devices = @($processes.Where({ $_.Name -eq 'MuMuNxDevice.exe' }))
+        Headless = @($processes.Where({ $_.Name -eq 'MuMuVMMHeadless.exe' }))
+        Available = $available
+    }
+}
+
+function Get-ProcessIndex {
+    param($Context,$Snapshot)
+    $prefix = [IO.Path]::GetFullPath($Context.Install.install_root).TrimEnd('\') + '\'
+    $map = @{}
+    $deviceCount = @($Snapshot.Devices).Count
+    $position = 0
+    foreach ($process in @($Snapshot.Devices) + @($Snapshot.Headless)) {
+        $position++
+        if ($null -eq $process -or [int]$process.ProcessId -le 0) { continue }
+        $line = [string]$process.CommandLine
+        $key = $null
+        if ($position -le $deviceCount) {
+            if (-not ([string]$process.ExecutablePath).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { continue }
+            $vm = [regex]::Match($line,'(?i)(?:^|\s)--vm(?:\s+|=)(?:"([^"]+)"|(\S+))(?=\s|$)')
+            $idx = [regex]::Match($line,'(?i)(?:^|\s)(?:-v|--vmindex)(?:\s+|=)(?:"([0-9]+)"|([0-9]+))(?=\s|$)')
+            $index = $idx.Groups[1].Value + $idx.Groups[2].Value
+            if ($vm.Success) {
+                $name = $vm.Groups[1].Value + $vm.Groups[2].Value
+                if ($idx.Success -and -not $name.EndsWith('-' + $index)) { continue }
+                $key = 'device:' + $name
+            } elseif ($idx.Success) { $key = 'index:' + $index }
+        } elseif ($line -match '(?:^|\s)--comment(?:\s+|=)(?:"([^"]+)"|(\S+))(?=\s|$)') {
+            $key = 'headless:' + $Matches[1] + $Matches[2]
+        }
+        if ($key -and (-not $map[$key] -or $process.CreationDate -gt $map[$key].CreationDate)) { $map[$key] = $process }
+    }
+    return $map
+}
+
+function Get-DiskInstances {
+    param($Context,[string]$Instance)
+    $root = [IO.Path]::GetFullPath($Context.Install.vms_path).TrimEnd('\')
+    $prefix = if ($Context.Install.edition -eq 'chinese') { 'MuMuPlayer' } else { 'MuMuPlayerGlobal' }
+    $pattern = '^' + $prefix + '-([0-9]+(?:\.[0-9]+)?)-(0|[1-9][0-9]*)$'
+    $seen = @{}
+    $filter = if ($Instance) { "$prefix-*-$Instance" } else { "$prefix-*" }
+    foreach ($dir in [IO.DirectoryInfo]::new($root).GetDirectories($filter)) {
+        if ($dir.Name -notmatch $pattern) { continue }
+        $version = $Matches[1]
+        $index = $Matches[2]
+        if ($Instance -and $index -ne $Instance) { continue }
+        if ($seen[$index] -or [long]$index -gt [int]::MaxValue) { throw "Invalid or ambiguous MuMu index $index in $root." }
+        $seen[$index] = $true
+        if ($version -notmatch '\.') { $version += '.0' }
+        $displayName = $dir.Name
+        $created = $last = 0L
+        $configs = [IO.Path]::Combine($dir.FullName,'configs')
+        $extraPath = [IO.Path]::Combine($configs,'extra_config.json')
+        $customerPath = [IO.Path]::Combine($configs,'customer_config.json')
+        foreach ($path in $root,$dir.FullName,$configs,$extraPath,$customerPath) {
+            $attr = [IO.FileInfo]::new($path).Attributes
+            if ([int]$attr -ne -1 -and ($attr -band [IO.FileAttributes]::ReparsePoint)) { throw "Unexpected link in MuMu instance: $path" }
+        }
+        if ([IO.File]::Exists($extraPath)) {
+            try {
+                $extra = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($extraPath))
+                if ($extra -isnot [pscustomobject]) { throw 'Expected instance metadata.' }
+                if ($extra.playerName -is [string] -and $extra.playerName.Trim()) { $displayName = $extra.playerName }
+                if ($extra.series) {
+                    $series = [string]$extra.series
+                    if ($series -notmatch '\.') { $series += '.0' }
+                    if ($series -ne $version) { throw "Folder and metadata disagree on Android $version versus $series." }
+                }
+                if ([string]$extra.createTime -match '^[0-9]+$') { $created = [long]$extra.createTime }
+            } catch { throw "Invalid instance metadata $extraPath. $_" }
+        }
+        if ([IO.File]::Exists($customerPath)) {
+            try {
+                $customer = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($customerPath))
+                $launch = [string]$customer.nxdevice.report.launch.last_timestamp
+                if ($launch -match '^[0-9]+$') { $last = [long]$launch }
+            } catch { throw "Invalid launch metadata $customerPath. $_" }
+        }
+        [pscustomobject]@{
+            index=$index; name=$displayName; android_version=$version; created_timestamp=$created; last_launch_timestamp=$last
+            vm_name=$dir.Name; path=$dir.FullName; extra_path=$extraPath
+            extra_stamp=[IO.File]::GetLastWriteTimeUtc($extraPath); root_stamp=[IO.Directory]::GetLastWriteTimeUtc($root)
+        }
+    }
+}
+
+function Get-SelectedInstance {
+    param($Context,[switch]$Refresh)
+    $cached = $Context.Selected
+    $root = $Context.Install.vms_path
+    if ($cached -and $cached.index -eq [string]$Context.Instance -and -not $Refresh -and
+        $cached.root_stamp -eq [IO.Directory]::GetLastWriteTimeUtc($root) -and
+        $cached.extra_stamp -eq [IO.File]::GetLastWriteTimeUtc($cached.extra_path) -and
+        [IO.Directory]::Exists($cached.path) -and -not ([IO.File]::GetAttributes($cached.path) -band [IO.FileAttributes]::ReparsePoint)) {
+        return $cached
+    }
+    $matches = @(Get-DiskInstances $Context $Context.Instance)
+    if ($matches.Count -ne 1) { throw "Expected one MuMu instance with index $($Context.Instance), found $($matches.Count) in $root." }
+    $item = $matches[0]
+    if ($cached -and ($cached.path -ne $item.path -or $cached.created_timestamp -ne $item.created_timestamp)) {
+        throw 'The selected instance was replaced or moved. Start the command again.'
+    }
+    if ($item.android_version -ne '12.0') { throw "Instance $($item.index) uses Android $($item.android_version). Only Android 12 is supported." }
+    if ($Context.PSObject.Properties['Selected']) { $Context.Selected = $item }
+    else { Add-Member -InputObject $Context -NotePropertyName Selected -NotePropertyValue $item }
+    return $item
+}
+
+function Get-RuntimeInfo {
+    param($Context,$Item,$ProcessIndex,[switch]$Probe,[long]$Deadline,[switch]$SelectionOnly)
+    $device = $ProcessIndex['device:' + $Item.vm_name]
+    if (-not $device) { $device = $ProcessIndex['index:' + $Item.index] }
+    $headless = $ProcessIndex['headless:' + $Item.vm_name]
+    $active = [bool]($device -or $headless)
+    $ready = $false
+    $result = $null
+    if ($Probe -or ($active -and -not $SelectionOnly)) {
+        $result = Invoke-Manager -Context $Context -Arguments @('sh','-v',$Item.index,'-c','getprop sys.boot_completed') -Description 'Android-ready probe' -TimeoutSeconds 5 -Deadline $Deadline -AllowFailure
+        $ready = (Test-CommandSuccess $result) -and -not $result.ErrorText -and ([string]$result.Text).Trim() -ceq '1'
+    }
+    $started = [datetime]::MinValue
+    foreach ($process in $device,$headless) { if ($process.CreationDate -is [datetime] -and $process.CreationDate -gt $started) { $started = $process.CreationDate } }
+    [pscustomobject]@{
+        index=$Item.index; name=$Item.name; android_version=$Item.android_version; error_code=0; disk_size_bytes=0
+        created_timestamp=$Item.created_timestamp; last_launch_timestamp=$Item.last_launch_timestamp
+        info_source='verified-vm-metadata'; started=$started
+        is_process_started=$active; is_android_started=$ready; pid=[int]$device.ProcessId; headless_pid=[int]$headless.ProcessId
+        player_state=if ($ready) { 'start_finished' } elseif ($active) { 'starting' } else { 'stopped' }
+        launch_err_code=0; launch_err_msg=''
+        boot_probe_exit_code=$result.ExitCode; boot_probe_timed_out=[bool]$result.TimedOut
+        boot_probe_output=if ($result.ErrorText) { "$($result.Text) $($result.ErrorText)" } else { [string]$result.Text }
     }
 }
 
 function Get-InstanceInventoryFromDisk {
-    param(
-        [Parameter(Mandatory = $true)]$Context,
-        $ProcessSnapshot,
-        [string]$Instance
-    )
-
-    $vmsPath = [System.IO.Path]::GetFullPath([string]$Context.Install.vms_path)
-    if (-not (Test-Path -LiteralPath $vmsPath -PathType Container)) {
-        throw "MuMu VMS path is missing: $vmsPath"
-    }
+    param($Context,$ProcessSnapshot,[string]$Instance)
     if (-not $ProcessSnapshot) { $ProcessSnapshot = Get-MuMuProcessSnapshot }
-    $installPrefix = [System.IO.Path]::GetFullPath([string]$Context.Install.install_root).TrimEnd('\') + '\'
-    $devices = @($ProcessSnapshot.Devices | Where-Object {
-        ([string]$_.ExecutablePath).StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)
-    })
-
-    $prefix = if ([string]$Context.Install.edition -eq 'chinese') { 'MuMuPlayer' } else { 'MuMuPlayerGlobal' }
-    $namePattern = '^{0}-(?<android>\d+(?:\.\d+)?)-(?<index>\d+)$' -f [regex]::Escape($prefix)
-    $instances = @()
-
-    foreach ($directory in Get-ChildItem -LiteralPath $vmsPath -Directory -ErrorAction Stop) {
-        $match = [regex]::Match($directory.Name, $namePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-        if (-not $match.Success) { continue }
-
-        $index = $match.Groups['index'].Value
-        if ($Instance -and $index -ne $Instance) { continue }
-        $androidVersion = $match.Groups['android'].Value
-        if ($androidVersion -notmatch '\.') { $androidVersion += '.0' }
-        $displayName = $directory.Name
-        $createdTimestamp = 0L
-        $lastLaunchTimestamp = 0L
-
-        $extraPath = Join-Path $directory.FullName 'configs\extra_config.json'
-        if (Test-Path -LiteralPath $extraPath -PathType Leaf) {
-            try {
-                $extra = [System.IO.File]::ReadAllText($extraPath) | ConvertFrom-Json
-                if (-not [string]::IsNullOrWhiteSpace([string]$extra.playerName)) { $displayName = [string]$extra.playerName }
-                if ([string]$extra.series -match '^\d+(?:\.\d+)?$') {
-                    $androidVersion = [string]$extra.series
-                    if ($androidVersion -notmatch '\.') { $androidVersion += '.0' }
-                }
-                if ([string]$extra.createTime -match '^\d+$') { $createdTimestamp = [int64]$extra.createTime }
-            } catch {
-                throw "MuMu instance metadata is invalid: $extraPath"
-            }
-        }
-
-        $customerPath = Join-Path $directory.FullName 'configs\customer_config.json'
-        if (Test-Path -LiteralPath $customerPath -PathType Leaf) {
-            try {
-                $customer = [System.IO.File]::ReadAllText($customerPath) | ConvertFrom-Json
-                $reportedLaunch = [string]$customer.nxdevice.report.launch.last_timestamp
-                if ($reportedLaunch -match '^\d+$') { $lastLaunchTimestamp = [int64]$reportedLaunch }
-            } catch {
-                # Older builds may not have this optional last-launch metadata.
-            }
-        }
-
-        $indexArgument = '(?:"' + [regex]::Escape($index) + '"|' + [regex]::Escape($index) + ')(?=\s|$)'
-        $vmArgument = '(?:"' + [regex]::Escape($directory.Name) + '"|' + [regex]::Escape($directory.Name) + ')(?=\s|$)'
-        $indexPattern = '(?:^|\s)(?:-v|--vmindex)(?:\s+|=)' + $indexArgument
-        $deviceVmPattern = '(?:^|\s)--vm(?:\s+|=)' + $vmArgument
-        $device = @($devices | Where-Object {
-            [string]$_.CommandLine -match $indexPattern -or [string]$_.CommandLine -match $deviceVmPattern
-        } | Sort-Object CreationDate -Descending | Select-Object -First 1)
-        $vmPattern = '(?:^|\s)--comment(?:\s+|=)' + $vmArgument
-        # The hypervisor can live outside this install. Match the complete VM name,
-        # including its edition, rather than just the Android version and index.
-        $headless = @($ProcessSnapshot.Headless | Where-Object {
-            [string]$_.CommandLine -match $vmPattern
-        } | Sort-Object CreationDate -Descending | Select-Object -First 1)
-
-        $androidStarted = $false
-        $probe = $null
-        # The selected instance is probed even when Windows process metadata is
-        # unavailable or a new MuMu build changes its process arguments again.
-        # Inventory scans probe only active guests, avoiding unrelated instances.
-        if ($Instance -or $device.Count -eq 1 -or $headless.Count -eq 1) {
-            $probe = Invoke-Manager -Context $Context -Arguments @(
-                'sh', '-v', $index, '-c', 'getprop sys.boot_completed'
-            ) -Description "MuMu Android-ready probe for instance $index" -TimeoutSeconds 5 -AllowFailure
-            $androidStarted = ($probe.ExitCode -eq 0 -and -not $probe.TimedOut -and $probe.Text.Trim() -eq '1')
-        }
-
-        $instances += [pscustomobject]@{
-            index                 = $index
-            name                  = $displayName
-            android_version       = $androidVersion
-            error_code            = 0
-            disk_size_bytes       = 0
-            created_timestamp     = $createdTimestamp
-            last_launch_timestamp = $lastLaunchTimestamp
-            info_source           = 'verified-vm-metadata'
-            is_process_started    = ($device.Count -eq 1 -or $headless.Count -eq 1)
-            is_android_started    = $androidStarted
-            pid                   = if ($device.Count -eq 1) { [int]$device[0].ProcessId } else { 0 }
-            headless_pid          = if ($headless.Count -eq 1) { [int]$headless[0].ProcessId } else { 0 }
-            player_state          = if ($androidStarted) { 'start_finished' } elseif ($device.Count -eq 1 -or $headless.Count -eq 1) { 'starting' } else { 'stopped' }
-            launch_err_code       = 0
-            launch_err_msg        = ''
-            boot_probe_exit_code  = if ($probe) { $probe.ExitCode } else { $null }
-            boot_probe_timed_out  = if ($probe) { [bool]$probe.TimedOut } else { $false }
-            boot_probe_output     = if ($probe) { $probe.Text } else { '' }
-        }
-    }
-
-    return @($instances | Sort-Object { [int]$_.index })
+    $map = Get-ProcessIndex $Context $ProcessSnapshot
+    $items = @(Get-DiskInstances $Context $Instance | Sort-Object { [int]$_.index })
+    foreach ($item in $items) { Get-RuntimeInfo $Context $item $map -Probe:([bool]$Instance) }
 }
 
 function Get-InstanceInfo {
-    param([Parameter(Mandatory = $true)]$Context)
-
-    $matches = @(Get-InstanceInventoryFromDisk -Context $Context -Instance ([string]$Context.Instance))
-    if ($matches.Count -ne 1) {
-        throw "Expected one MuMu instance with index $($Context.Instance), found $($matches.Count) in $($Context.Install.vms_path)."
-    }
-    return $matches[0]
+    param($Context,[long]$Deadline)
+    $item = Get-SelectedInstance $Context
+    $snapshot = Get-MuMuProcessSnapshot -Deadline $Deadline
+    $map = Get-ProcessIndex $Context $snapshot
+    return Get-RuntimeInfo $Context $item $map -Probe -Deadline $Deadline
 }
 
 function Get-InstanceSettings {
@@ -458,11 +551,12 @@ function Set-InstanceSettings {
 
     $rootValue = $VendorRootEnabled.ToString().ToLowerInvariant()
     Write-Step "Setting instance $($Context.Instance): MuMu root=$rootValue, system writable=true"
-    [void](Invoke-Manager -Context $Context -Arguments @(
+    $update = Invoke-Manager -Context $Context -Arguments @(
         'setting', '-v', $Context.Instance,
         '-k', 'root_permission', '-val', $rootValue,
         '-k', 'system_disk_readonly', '-val', 'false'
-    ) -Description 'MuMu settings update' -ShowOutput)
+    ) -Description 'MuMu settings update' -ShowOutput
+    [void](Convert-ManagerJson $update 'MuMu settings update')
 
     $settings = Get-InstanceSettings -Context $Context
     if ([string]$settings.root_permission -ne $rootValue -or
@@ -471,84 +565,105 @@ function Set-InstanceSettings {
     }
 }
 
-function Stop-Instance {
-    param([Parameter(Mandatory = $true)]$Context)
+function Get-ManagerRuntime {
+    param($Context,[long]$Deadline)
+    $result = Invoke-Manager $Context @('info','-v',$Context.Instance) -Description 'MuMu state' -TimeoutSeconds 5 -Deadline $Deadline -AllowFailure
+    if (-not (Test-CommandSuccess $result)) { return $null }
+    $state = Convert-ManagerJson $result 'MuMu state'
+    if ([string]$state.index -cne [string]$Context.Instance -or [string]$state.android_version -notin @('12','12.0') -or
+        ($Context.Selected.created_timestamp -and [string]$state.created_timestamp -ne [string]$Context.Selected.created_timestamp)) {
+        throw 'MuMu reported a different instance. Refusing a transition.'
+    }
+    if ($state.is_android_started -isnot [bool] -or $state.is_process_started -isnot [bool]) { return $null }
+    return $state
+}
 
-    $info = Get-InstanceInfo -Context $Context
-    $headlessAlive = $false
-    if ([int]$info.headless_pid -gt 0) {
-        $headlessAlive = [bool](Get-Process -Id ([int]$info.headless_pid) -ErrorAction SilentlyContinue)
-    }
-    if (-not [bool]$info.is_process_started -and -not [bool]$info.is_android_started -and -not $headlessAlive) {
-        Start-Sleep -Seconds 2
-        return
-    }
-    Write-Step "Stopping instance $($Context.Instance) cleanly"
-    [void](Invoke-Manager -Context $Context -Arguments @('control', '-v', $Context.Instance, 'shutdown') -Description 'MuMu shutdown' -AllowFailure -ShowOutput)
-    $deadline = [DateTime]::UtcNow.AddSeconds(90)
-    $nextRetry = [DateTime]::UtcNow.AddSeconds(15)
-    $stableSince = $null
+function Stop-Instance {
+    param([Parameter(Mandatory = $true)]$Context, [ValidateRange(1,180)][int]$TimeoutSeconds=90)
+    if ($Context.AdbTransport) { $Context.AdbTransport = $null }
+    $end = (Get-ClockMs) + $TimeoutSeconds * 1000
+    $nextRequest = 0L
+    $stable = $null
+    $requested = $false
+    $last = ''
     do {
-        Start-Sleep -Milliseconds 500
-        $info = Get-InstanceInfo -Context $Context
-        $headlessAlive = $false
-        if ([int]$info.headless_pid -gt 0) {
-            $headlessAlive = [bool](Get-Process -Id ([int]$info.headless_pid) -ErrorAction SilentlyContinue)
-        }
-        if (-not [bool]$info.is_process_started -and -not [bool]$info.is_android_started -and -not $headlessAlive) {
-            if (-not $stableSince) { $stableSince = [DateTime]::UtcNow }
-            if (([DateTime]::UtcNow - $stableSince).TotalSeconds -ge 5) {
-                Start-Sleep -Seconds 2
-                return
+        $info = Get-InstanceInfo $Context -Deadline $end
+        $active = $info.is_process_started -or $info.is_android_started
+        $stopped = $false
+        if (-not $active -and -not $info.boot_probe_timed_out) {
+            # A transport failure is not evidence of shutdown. Verify stopped
+            # state with Manager even when both PIDs have disappeared.
+            $state = Get-ManagerRuntime $Context $end
+            if ($state) {
+                $active = $state.is_process_started -or $state.is_android_started
+                $stopped = -not $active
             }
+        }
+        $now = Get-ClockMs
+        if ($now -ge $end) { break }
+        if ($stopped) {
+            if ($null -eq $stable) { $stable = $now }
+            # Retain the full five-second stability window plus the original
+            # two-second settling interval, probing throughout both.
+            $window = if ($requested) { 7000 } else { 2000 }
+            if ($now - $stable -ge $window) { return }
         } else {
-            $stableSince = $null
+            $stable = $null
+            if ($active -and $now -ge $nextRequest) {
+                Write-Step "Stopping instance $($Context.Instance) cleanly"
+                $shutdown = Invoke-Manager $Context @('control','-v',$Context.Instance,'shutdown') -Description 'MuMu shutdown' -TimeoutSeconds 15 -Deadline $end -AllowFailure -ShowOutput
+                $last = "exit=$($shutdown.ExitCode) $($shutdown.Text) $($shutdown.ErrorText)"
+                $requested = $true
+                $nextRequest = (Get-ClockMs) + 15000
+            }
         }
-        if ([DateTime]::UtcNow -ge $nextRetry) {
-            Write-Step 'MuMu reported a transient stop; repeating the clean shutdown request'
-            [void](Invoke-Manager -Context $Context -Arguments @('control', '-v', $Context.Instance, 'shutdown') -Description 'MuMu shutdown retry' -AllowFailure -ShowOutput)
-            $nextRetry = [DateTime]::UtcNow.AddSeconds(15)
-        }
-    } while ([DateTime]::UtcNow -lt $deadline)
-    throw "Instance $($Context.Instance) Android runtime did not remain stopped for five seconds within the 90-second safety window. No forced process kill was used."
+        Wait-UntilNextProbe $end 500
+    } while ((Get-ClockMs) -lt $end)
+    throw "Instance $($Context.Instance) did not remain stopped within $TimeoutSeconds seconds. No forced stop used. $last Probe: $($info.boot_probe_output)"
 }
 
 function Start-Instance {
     param(
         [Parameter(Mandatory = $true)]$Context,
-        [ValidateRange(1, 600)][int]$TimeoutSeconds = 120,
-        [ValidateRange(1, 3)][int]$MaxAttempts = 3
+        [ValidateRange(1,600)][int]$TimeoutSeconds = 120,
+        [ValidateRange(1,3)][int]$MaxAttempts = 3
     )
-
-    $info = Get-InstanceInfo -Context $Context
-    if ([bool]$info.is_android_started) {
+    $end = (Get-ClockMs) + $TimeoutSeconds * 1000
+    $info = Get-InstanceInfo $Context -Deadline $end
+    if ($info.is_android_started) {
         Write-Step "Instance $($Context.Instance) is already Android-ready"
         return $info
     }
-
+    $last = ''
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        Write-Step "Launching instance $($Context.Instance) (verified attempt $attempt of $MaxAttempts)"
-        [void](Invoke-Manager -Context $Context -Arguments @('control', '-v', $Context.Instance, 'launch') -Description 'MuMu launch' -AllowFailure -ShowOutput)
-        $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-        do {
-            $info = Get-InstanceInfo -Context $Context
-            # Get-InstanceInfo already verifies an exact sys.boot_completed=1
-            # response and a successful, bounded shell command. A frontend PID
-            # is diagnostic information, not an additional Android boot gate.
-            if ([bool]$info.is_android_started) {
+        if ($attempt -gt 1) {
+            Stop-Instance $Context
+            $end = (Get-ClockMs) + $TimeoutSeconds * 1000
+            $info = Get-InstanceInfo $Context -Deadline $end
+            if ($info.is_android_started) { return $info }
+        }
+        $running = $info.is_process_started
+        if (-not $running -and $Context.Manager) {
+            $state = Get-ManagerRuntime $Context $end
+            if (-not $state) { throw "Unable to confirm instance $($Context.Instance) state before launch. Retry after MuMuManager responds." }
+            $running = $state.is_process_started -or $state.is_android_started
+        }
+        if (-not $running) {
+            Write-Step "Launching instance $($Context.Instance) (attempt $attempt of $MaxAttempts)"
+            $launch = Invoke-Manager -Context $Context -Arguments @('control','-v',$Context.Instance,'launch') -Description 'MuMu launch' -TimeoutSeconds 45 -Deadline $end -AllowFailure -ShowOutput
+            $last = "exit=$($launch.ExitCode) $($launch.Text) $($launch.ErrorText)"
+        } else { Write-Step "Waiting for running instance $($Context.Instance)" }
+        while ((Get-ClockMs) -lt $end) {
+            $info = Get-InstanceInfo $Context -Deadline $end
+            if ($info.is_android_started) {
                 Write-Step "Instance $($Context.Instance) is Android-ready"
                 return $info
             }
             if ([int]$info.launch_err_code -ne 0) { break }
-            Start-Sleep -Seconds 1
-        } while ([DateTime]::UtcNow -lt $deadline)
-
-        if ($attempt -lt $MaxAttempts) {
-            Write-Step 'MuMu did not reach Android-ready state; retrying after a clean stop'
-            Stop-Instance -Context $Context
+            Wait-UntilNextProbe $end 1000
         }
     }
-    throw "Instance $($Context.Instance) failed to boot after $MaxAttempts attempt(s). state=$($info.player_state), code=$($info.launch_err_code), message=$($info.launch_err_msg), device_pid=$($info.pid), headless_pid=$($info.headless_pid), boot_probe_exit=$($info.boot_probe_exit_code), boot_probe_timed_out=$($info.boot_probe_timed_out), boot_probe_output=$($info.boot_probe_output)"
+    throw "Instance $($Context.Instance) failed to boot after $MaxAttempts attempt(s). state=$($info.player_state), device_pid=$($info.pid), headless_pid=$($info.headless_pid), boot_probe_exit=$($info.boot_probe_exit_code), boot_probe_timed_out=$($info.boot_probe_timed_out), boot_probe_output=$($info.boot_probe_output), launch=$last"
 }
 
 function Invoke-ColdBoot {
@@ -562,10 +677,11 @@ function Invoke-ManagerShell {
         [Parameter(Mandatory = $true)]$Context,
         [Parameter(Mandatory = $true)][string]$Command,
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 45,
+        [long]$Deadline,
         [switch]$AllowFailure,
         [switch]$ShowOutput
     )
-    return Invoke-Manager -Context $Context -Arguments @('sh', '-v', $Context.Instance, '-c', $Command) -Description 'MuMu guest command' -TimeoutSeconds $TimeoutSeconds -AllowFailure:$AllowFailure -ShowOutput:$ShowOutput
+    return Invoke-Manager -Context $Context -Arguments @('sh', '-v', $Context.Instance, '-c', $Command) -Description 'MuMu guest command' -TimeoutSeconds $TimeoutSeconds -Deadline $Deadline -AllowFailure:$AllowFailure -ShowOutput:$ShowOutput
 }
 
 function ConvertTo-ShellSingleQuoted {
@@ -577,22 +693,24 @@ function Invoke-RootShell {
     param(
         [Parameter(Mandatory = $true)]$Context,
         [Parameter(Mandatory = $true)][string]$Command,
-        [string]$Phase = 'Kitsune'
+        [string]$Phase = 'Kitsune',
+        [long]$OperationDeadline
     )
 
     $marker = '__MUMU_MAGISK_ROOT_COMMAND_OK__'
     $payload = 'set -eu; test "$(id -u)" = 0; ' + $Command + '; echo ' + $marker
     $guestCommand = '/system/bin/su -c ' + (ConvertTo-ShellSingleQuoted -Value $payload)
-    $deadline = [DateTime]::UtcNow.AddSeconds(45)
+    $deadline = (Get-ClockMs) + 45 * 1000
+    if ($OperationDeadline -and $OperationDeadline -lt $deadline) { $deadline = $OperationDeadline }
     do {
-        $result = Invoke-ManagerShell -Context $Context -Command $guestCommand -AllowFailure
-        if ($result.ExitCode -eq 0 -and $result.Output -contains $marker) {
+        $result = Invoke-ManagerShell -Context $Context -Command $guestCommand -Deadline $deadline -AllowFailure
+        if ((Test-CommandSuccess $result) -and $result.Output[-1] -ceq $marker -and @($result.Output -ceq $marker).Count -eq 1) {
             return @($result.Output | Where-Object { $_ -ne $marker })
         }
-        Start-Sleep -Seconds 2
-    } while ([DateTime]::UtcNow -lt $deadline)
+        Wait-UntilNextProbe $deadline 2000
+    } while ((Get-ClockMs) -lt $deadline)
 
-    $details = $result.Text
+    $details = "$($result.Text) $($result.ErrorText)"
     if ([string]::IsNullOrWhiteSpace($details)) { $details = 'no root response after 45 seconds' }
     throw "$Phase root access was not authorized for Android Shell. Open Kitsune, enable [SharedUID] Shell on the Superuser tab (or accept and remember the MuMu root prompt during prepare), then rerun this command. Details: $details"
 }
@@ -611,35 +729,68 @@ function Invoke-VendorRootShell {
         throw 'MuMu vendor root is not enabled for this instance.'
     }
 
-    [void](Invoke-Manager -Context $Context -Arguments @('adb', '-v', $Context.Instance, '-c', 'root') -Description 'MuMu root ADB bootstrap' -AllowFailure)
-    $deadline = [DateTime]::UtcNow.AddSeconds(45)
+    $deadline = (Get-ClockMs) + 45 * 1000
+    $requested = $false
     do {
-        $probe = Invoke-Manager -Context $Context -Arguments @('adb', '-v', $Context.Instance, '-c', 'shell id') -Description 'MuMu root ADB check' -AllowFailure
-        if ($probe.Text -match 'uid=0\(root\)') {
-            $result = Invoke-Manager -Context $Context -Arguments @('adb', '-v', $Context.Instance, '-c', "shell $Command") -Description 'MuMu root ADB command' -AllowFailure
-            if ($result.ExitCode -eq 0) { return @($result.Output) }
-            throw "MuMu root ADB command failed: $($result.Text)"
+        $probe = Invoke-Manager -Context $Context -Arguments @('adb', '-v', $Context.Instance, '-c', 'shell id') -Description 'MuMu root ADB check' -Deadline $deadline -TimeoutSeconds 5 -AllowFailure
+        if ((Test-CommandSuccess $probe) -and $probe.Text -cmatch '\Auid=0\(root\)(?: [^\r\n]+)?\z') {
+            $result = Invoke-Manager -Context $Context -Arguments @('adb', '-v', $Context.Instance, '-c', "shell $Command") -Description 'MuMu root ADB command' -TimeoutSeconds 60 -AllowFailure
+            if (Test-CommandSuccess $result) { return @($result.Output) }
+            throw "MuMu root ADB command failed: $($result.Text) $($result.ErrorText)"
         }
-        Start-Sleep -Seconds 2
-    } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $requested) {
+            # adbd can restart before the client returns. Only the subsequent
+            # independent identity probe authorizes a command.
+            [void](Invoke-Manager -Context $Context -Arguments @('adb', '-v', $Context.Instance, '-c', 'root') -Description 'MuMu root ADB bootstrap' -TimeoutSeconds 5 -Deadline $deadline -AllowFailure)
+            $requested = $true
+        }
+        Wait-UntilNextProbe $deadline 1000
+    } while ((Get-ClockMs) -lt $deadline)
 
-    $details = $probe.Text
+    $details = "$($probe.Text) $($probe.ErrorText)"
     if ([string]::IsNullOrWhiteSpace($details)) { $details = 'root ADB did not become ready within 45 seconds' }
     throw "MuMu's temporary root ADB bootstrap is unavailable. Confirm Root permission is on and cold-start the instance. Details: $details"
+}
+
+function Test-ExistingAdbTransport {
+    param($Context,[long]$Deadline)
+    # Some releases hang in a redundant "adb connect" even when the VM is
+    # already online. Never connect to a guessed port or a default device.
+    $state = Get-ManagerRuntime $Context $Deadline
+    if (-not $state -or $state.adb_host_ip -cne '127.0.0.1' -or [string]$state.adb_port -notmatch '\A[1-9][0-9]{0,4}\z' -or
+        [int]$state.adb_port -gt 65535) { return $false }
+    $root = $Context.Install.install_root
+    $path = $root
+    foreach ($part in 'nx_device','12.0','shell','adb.exe') {
+        $path = [IO.Path]::Combine($path,$part)
+        $attr = [IO.FileInfo]::new($path).Attributes
+        if ([int]$attr -eq -1 -or ($attr -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    }
+    $serial = '127.0.0.1:' + $state.adb_port
+    $boot = 'cat /proc/sys/kernel/random/boot_id'
+    $manager = Invoke-ManagerShell $Context $boot -TimeoutSeconds 5 -Deadline $Deadline -AllowFailure
+    if (-not (Test-CommandSuccess $manager) -or $manager.Text -notmatch '\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z') { return $false }
+    $device = Invoke-NativeCommand $path @('-s',$serial,'shell',$boot) -TimeoutSeconds 5 -Deadline $Deadline -AllowFailure
+    if (-not (Test-CommandSuccess $device) -or $device.Text -cne $manager.Text) { return $false }
+    $link = @{ Serial=$serial; Path=$path; BootId=$manager.Text }
+    Add-Member -InputObject $Context -NotePropertyName AdbTransport -NotePropertyValue $link -Force
+    Write-Step "Reusing the verified ADB connection for instance $($Context.Instance)"
+    return $true
 }
 
 function Wait-ForManagerAdb {
     param([Parameter(Mandatory = $true)]$Context)
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    $deadline = (Get-ClockMs) + 60 * 1000
     do {
         $probe = Invoke-Manager -Context $Context -Arguments @(
             'adb', '-v', $Context.Instance, '-c', 'get-state'
-        ) -Description 'MuMu ADB readiness probe' -TimeoutSeconds 5 -AllowFailure
-        if ($probe.ExitCode -eq 0 -and $probe.Text -match '(?m)^device$') { return }
-        Start-Sleep -Seconds 1
-    } while ([DateTime]::UtcNow -lt $deadline)
-    throw "Instance $($Context.Instance) Android booted, but MuMu's ADB transport did not become ready within 60 seconds."
+        ) -Description 'MuMu ADB readiness probe' -TimeoutSeconds 5 -Deadline $deadline -AllowFailure
+        if ((Test-CommandSuccess $probe) -and $probe.Text -ceq 'device') { return }
+        if ($probe.TimedOut -and -not $Context.AdbTransport -and (Test-ExistingAdbTransport $Context $deadline)) { continue }
+        Wait-UntilNextProbe $deadline 1000
+    } while ((Get-ClockMs) -lt $deadline)
+    throw "Instance $($Context.Instance) Android booted, but MuMu's ADB transport did not become ready within 60 seconds. Close and reopen the target instance, then retry. Last ADB response: $($probe.ExitCode) $($probe.Text) $($probe.ErrorText)"
 }
 
 function Push-Sanitizer {
@@ -650,30 +801,39 @@ function Push-Sanitizer {
         throw "Guest sanitizer is missing: $localPath"
     }
     $hostSha256 = (Get-FileHash -LiteralPath $localPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $remote = $script:RemoteSanitizer
+    $check = Invoke-ManagerShell $Context "if test -L $remote; then echo LINK; elif test -e $remote; then sha256sum $remote; else echo ABSENT; fi" -TimeoutSeconds 10
+    if ($check.Text -cmatch ('\A' + $hostSha256 + '\s+' + [regex]::Escape($remote) + '\z')) {
+        Wait-ForManagerAdb $Context
+        return $hostSha256
+    }
+    if ($check.Text -cne 'ABSENT') { throw 'Unexpected guest upload destination or hash. Refusing to overwrite it.' }
     $pushCommand = 'push "{0}" "{1}"' -f $localPath, $script:RemoteSanitizer
     Wait-ForManagerAdb -Context $Context
-    Write-Step 'Uploading the transparent guest sanitizer through MuMuManager'
+    Write-Step 'Uploading the guest helper to the selected Android instance'
     $pushResult = $null
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $pushResult = Invoke-Manager -Context $Context -Arguments @(
             'adb', '-v', $Context.Instance, '-c', $pushCommand
         ) -Description 'Sanitizer upload' -TimeoutSeconds 20 -AllowFailure -ShowOutput
-        if ($pushResult.ExitCode -eq 0) { break }
+        if (Test-CommandSuccess $pushResult) { break }
         if ($attempt -lt 3) {
             Write-Step "ADB upload was transiently unavailable; retrying ($attempt of 3)"
             Start-Sleep -Seconds 2
             Wait-ForManagerAdb -Context $Context
         }
     }
-    if (-not $pushResult -or $pushResult.ExitCode -ne 0) {
+    if (-not (Test-CommandSuccess $pushResult)) {
         throw "Sanitizer upload failed after three bounded attempts: $($pushResult.Text)"
     }
     $verify = Invoke-ManagerShell -Context $Context -Command "sha256sum $script:RemoteSanitizer"
-    $match = [regex]::Match($verify.Text, '(?im)^([0-9a-f]{64})\s+')
+    $match = [regex]::Match($verify.Text, '\A([0-9a-f]{64})\s+' + [regex]::Escape($script:RemoteSanitizer) + '\z')
     if (-not $match.Success -or $match.Groups[1].Value.ToLowerInvariant() -ne $hostSha256) {
         throw 'Guest sanitizer transfer failed SHA-256 verification.'
     }
-    [void](Invoke-ManagerShell -Context $Context -Command "chmod 700 $script:RemoteSanitizer")
+    $mode = Invoke-ManagerShell $Context "test ! -L $remote && chmod 700 $remote && test -x $remote && echo READY"
+    if ($mode.Text -cne 'READY') { throw 'Could not verify sanitizer permissions.' }
+    $script:Upload = @{ Context=$Context; Path=$remote; Hash=$hostSha256 }
     return $hostSha256
 }
 
@@ -682,13 +842,14 @@ function Get-VendorSuSha256 {
 
     $command = "$script:RemoteSanitizer vendor-hash"
     $output = @(Invoke-VendorRootShell -Context $Context -Command $command)
-    $entries = @()
+    $entries = [Collections.Generic.List[object]]::new()
     foreach ($line in $output) {
         $match = [regex]::Match([string]$line, '^([0-9a-fA-F]{64})\s+(/system/(?:bin|xbin)/su)$')
         if ($match.Success) {
-            $entries += [pscustomobject]@{ Hash = $match.Groups[1].Value.ToLowerInvariant(); Path = $match.Groups[2].Value }
+            $entries.Add([pscustomobject]@{ Hash = $match.Groups[1].Value.ToLowerInvariant(); Path = $match.Groups[2].Value })
         }
     }
+    if ($output[-1] -cne "VENDOR_HASH_SCAN_OK count=$($entries.Count)" -or $output.Count -ne $entries.Count + 1) { throw 'Incomplete vendor scan.' }
     if ($entries.Count -lt 1) { throw 'Could not capture a visible MuMu vendor su binary.' }
     $hashes = @($entries | Select-Object -ExpandProperty Hash -Unique)
     if ($hashes.Count -ne 1) { throw 'MuMu vendor su clients do not have one matching SHA-256; refusing to continue.' }
@@ -706,15 +867,17 @@ function Assert-ExactKitsuneApk {
 }
 
 function Get-KitsunePackageInfo {
-    param([Parameter(Mandatory = $true)]$Context)
-
-    $command = "dumpsys package $script:PackageName 2>/dev/null | grep -E 'versionCode=|versionName=' | head -n 4"
-    $result = Invoke-ManagerShell -Context $Context -Command $command -AllowFailure
-    return [pscustomobject]@{
-        Installed   = ($result.Text -match 'versionCode=')
-        VersionCode = if ($result.Text -match 'versionCode=(\d+)') { $Matches[1] } else { $null }
-        VersionName = if ($result.Text -match 'versionName=([^\s]+)') { $Matches[1] } else { $null }
-        Text        = $result.Text
+    param($Context,[long]$Deadline)
+    $command = "dumpsys package $script:PackageName 2>/dev/null | grep -E 'versionCode=|versionName='"
+    $result = Invoke-ManagerShell -Context $Context -Command $command -Deadline $Deadline -TimeoutSeconds 10 -AllowFailure
+    $codes = [regex]::Matches($result.Text,'(?m)^\s*versionCode=([0-9]+)(?=\s|$)')
+    $names = [regex]::Matches($result.Text,'(?m)^\s*versionName=(\S+)')
+    $valid = (Test-CommandSuccess $result) -and $codes.Count -eq 1 -and $names.Count -eq 1
+    [pscustomobject]@{
+        Installed=$valid
+        VersionCode=if ($valid) { $codes[0].Groups[1].Value } else { $null }
+        VersionName=if ($valid) { $names[0].Groups[1].Value } else { $null }
+        Text="$($result.Text) $($result.ErrorText)"
     }
 }
 
@@ -722,7 +885,7 @@ function Assert-ExactKitsunePackage {
     param([Parameter(Mandatory = $true)]$Context)
     $package = Get-KitsunePackageInfo -Context $Context
     if (-not $package.Installed -or $package.VersionCode -ne $script:ExpectedVersionCode -or
-        $package.VersionName -ne $script:ExpectedVersionName) {
+        $package.VersionName -cne $script:ExpectedVersionName) {
         throw "Expected Kitsune $script:ExpectedVersionName ($script:ExpectedVersionCode), but package state was: $($package.Text)"
     }
 }
@@ -732,17 +895,19 @@ function Install-KitsuneApk {
 
     $apkPath = Assert-ExactKitsuneApk
     Write-Step "Installing verified Kitsune $script:ExpectedVersionName ($script:ExpectedVersionCode)"
-    [void](Invoke-Manager -Context $Context -Arguments @(
+    $result = Invoke-Manager -Context $Context -Arguments @(
         'control', '-v', $Context.Instance, 'app', 'install', '-apk', $apkPath
-    ) -Description 'Kitsune APK install' -ShowOutput)
+    ) -Description 'Kitsune APK install' -ShowOutput
+    $installed = Convert-ManagerJson $result 'Kitsune APK install'
+    if ($installed.package -and $installed.package -cne $script:PackageName) { throw 'Manager reported a different package.' }
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    $deadline = (Get-ClockMs) + 60 * 1000
     do {
-        Start-Sleep -Seconds 1
-        $package = Get-KitsunePackageInfo -Context $Context
+        $package = Get-KitsunePackageInfo -Context $Context -Deadline $deadline
         if ($package.Installed -and $package.VersionCode -eq $script:ExpectedVersionCode -and
-            $package.VersionName -eq $script:ExpectedVersionName) { return }
-    } while ([DateTime]::UtcNow -lt $deadline)
+            $package.VersionName -ceq $script:ExpectedVersionName) { return }
+        Wait-UntilNextProbe $deadline 1000
+    } while ((Get-ClockMs) -lt $deadline)
     throw "Kitsune package did not become $script:ExpectedVersionName ($script:ExpectedVersionCode) after installation."
 }
 
@@ -754,22 +919,22 @@ function Launch-Kitsune {
 }
 
 function Test-KitsuneAppRoot {
-    param([Parameter(Mandatory = $true)]$Context)
+    param([Parameter(Mandatory = $true)]$Context,[long]$Deadline)
 
     # The pinned manager starts this libsu service only after obtaining real root.
     # MuMu's root setting and root ADB do not prove that the app was authorized.
-    $result = Invoke-ManagerShell -Context $Context -Command 'ps -A -o UID,NAME' -TimeoutSeconds 5 -AllowFailure
+    $result = Invoke-ManagerShell -Context $Context -Command 'ps -A -o UID,NAME' -TimeoutSeconds 5 -Deadline $Deadline -AllowFailure
     $pattern = '^\s*0\s+' + [regex]::Escape($script:PackageName + ':root:0') + '\s*$'
-    return ($result.ExitCode -eq 0 -and @($result.Output | Where-Object { $_ -match $pattern }).Count -gt 0)
+    return ((Test-CommandSuccess $result) -and @($result.Output -cmatch $pattern).Count -eq 1)
 }
 
 function Restart-Kitsune {
     param([Parameter(Mandatory = $true)]$Context)
 
-    $command = "am force-stop $script:PackageName; if pidof $script:PackageName >/dev/null; then echo MUMU_KITSUNE_STILL_RUNNING; else echo MUMU_KITSUNE_STOPPED; fi"
+    $command = "am force-stop $script:PackageName && if pidof $script:PackageName >/dev/null; then echo MUMU_KITSUNE_STILL_RUNNING; else echo MUMU_KITSUNE_STOPPED; fi"
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $result = Invoke-ManagerShell -Context $Context -Command $command -TimeoutSeconds 10 -AllowFailure
-        if ($result.ExitCode -eq 0 -and $result.Output -contains 'MUMU_KITSUNE_STOPPED') {
+        if ((Test-CommandSuccess $result) -and $result.Text -ceq 'MUMU_KITSUNE_STOPPED') {
             Launch-Kitsune -Context $Context
             return
         }
@@ -790,14 +955,14 @@ function Ensure-KitsuneAppRoot {
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         Write-Step "Opening Kitsune and verifying its root access (attempt $attempt of 3)"
         Restart-Kitsune -Context $Context
-        $deadline = [DateTime]::UtcNow.AddSeconds($RootTimeoutSeconds)
+        $deadline = (Get-ClockMs) + $RootTimeoutSeconds * 1000
         do {
-            if (Test-KitsuneAppRoot -Context $Context) {
+            if (Test-KitsuneAppRoot -Context $Context -Deadline $deadline) {
                 Write-Step 'Verified Kitsune app root access'
                 return
             }
-            Start-Sleep -Seconds 1
-        } while ([DateTime]::UtcNow -lt $deadline)
+            Wait-UntilNextProbe $deadline 1000
+        } while ((Get-ClockMs) -lt $deadline)
     }
     throw 'MuMu did not grant Kitsune app root access. Choose Remember choice forever and Allow in its root dialog, then rerun prepare. MuMu vendor root remains enabled; Direct Install cannot be offered until the app itself has root.'
 }
@@ -824,7 +989,7 @@ function Test-SystemModeRunning {
     $command = 'test "$(/sbin/magisk -V 2>/dev/null)" = 31000 && test "$(pidof magiskd | wc -w)" = 1 && echo ' + $marker
     $result = Invoke-ManagerShell -Context $Context -Command $command -TimeoutSeconds 15 -AllowFailure
     # MuMuManager can return exit code 0 even when the guest command failed.
-    return ($result.ExitCode -eq 0 -and $result.Output -contains $marker)
+    return ((Test-CommandSuccess $result) -and $result.Text -ceq $marker)
 }
 
 function Test-KitsuneShellAuthorization {
@@ -833,14 +998,14 @@ function Test-KitsuneShellAuthorization {
     $identity = Invoke-Manager -Context $Context -Arguments @(
         'adb', '-v', $Context.Instance, '-c', 'shell id -u'
     ) -Description 'Android Shell identity check' -TimeoutSeconds 5 -AllowFailure
-    if ($identity.ExitCode -ne 0 -or $identity.Text -ne '2000') { return $false }
+    if (-not (Test-CommandSuccess $identity) -or $identity.Text -cne '2000') { return $false }
     # A cold boot returns ADB to UID 2000, even with MuMu root enabled. Request
     # that UID's actual Magisk grant. MuMuManager sh is a privileged vendor channel
     # and cannot establish that ordinary Android Shell is authorized.
     $result = Invoke-Manager -Context $Context -Arguments @(
         'adb', '-v', $Context.Instance, '-c', 'shell /sbin/magisk su -c id'
     ) -Description 'Kitsune Android Shell authorization' -TimeoutSeconds 15 -AllowFailure
-    return ($result.ExitCode -eq 0 -and $result.Text -match '(?m)^uid=0\(root\)\s+.*\bcontext=u:r:magisk:s0\s*$')
+    return ((Test-CommandSuccess $result) -and $result.Text -cmatch '\Auid=0\(root\) [^\r\n]*\bcontext=u:r:magisk:s0\z')
 }
 
 function Ensure-KitsuneShellAuthorization {
@@ -849,16 +1014,18 @@ function Ensure-KitsuneShellAuthorization {
     if (-not (Test-SystemModeRunning -Context $Context)) {
         Write-Step 'Starting the first System Mode boot; the MuMu su daemon is already disabled'
         [void](Invoke-ColdBoot -Context $Context)
+        Assert-Android12Guest $Context
+        Wait-ForManagerAdb $Context
     } else {
         Write-Step 'Kitsune System Mode is already running on this boot'
     }
-    [void](Push-Sanitizer -Context $Context)
     # A resumed finalize can still have root ADB from its system-file gate.
     # Verify the real shell user's grant, never root's unconditional access.
-    [void](Invoke-Manager -Context $Context -Arguments @(
-        'adb', '-v', $Context.Instance, '-c', 'unroot'
-    ) -Description 'Restore Android Shell identity for Magisk authorization')
-    Wait-ForManagerAdb -Context $Context
+    $identity = Invoke-Manager $Context @('adb','-v',$Context.Instance,'-c','shell id -u') -TimeoutSeconds 5
+    if ($identity.Text -ne '2000') {
+        [void](Invoke-Manager $Context @('adb','-v',$Context.Instance,'-c','unroot') -Description 'Restore Android Shell identity' -TimeoutSeconds 5 -AllowFailure)
+        Wait-ForManagerAdb $Context
+    }
     Launch-Kitsune -Context $Context
 
     Write-Host 'If Kitsune asks for Shell superuser access, choose Grant.'
@@ -869,9 +1036,9 @@ function Ensure-KitsuneShellAuthorization {
         Write-Host 'Kitsune is now running in System Mode.' -ForegroundColor Green
         Write-Host 'Open its Superuser tab and enable [SharedUID] Shell.'
         [void](Read-Host 'After the Shell switch is ON, press Enter')
-    }
-    if (-not (Test-KitsuneShellAuthorization -Context $Context)) {
-        throw 'Kitsune did not authorize [SharedUID] Shell. MuMu root has not been disabled; enable the switch and rerun finalize.'
+        if (-not (Test-KitsuneShellAuthorization -Context $Context)) {
+            throw 'Kitsune did not authorize [SharedUID] Shell. Enable the switch and rerun finalize.'
+        }
     }
     Write-Step 'Verified Kitsune authorization for [SharedUID] Shell'
 }
@@ -879,23 +1046,22 @@ function Ensure-KitsuneShellAuthorization {
 function Wait-ForStableMagiskDaemon {
     param([Parameter(Mandatory = $true)]$Context)
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $deadline = (Get-ClockMs) + 30 * 1000
     $consecutive = 0
     $lastCount = $null
     do {
         $daemonCountCommand = 'pidof magiskd | wc -w'
-        $output = @(Invoke-RootShell -Context $Context -Command $daemonCountCommand -Phase 'Kitsune qualification')
-        $line = @($output | Where-Object { [string]$_ -match '^\d+$' } | Select-Object -Last 1)
+        $output = @(Invoke-RootShell -Context $Context -Command $daemonCountCommand -Phase 'Kitsune qualification' -OperationDeadline $deadline)
         $lastCount = $null
-        if ($line.Count -eq 1) { $lastCount = [int]$line[0] }
+        if ($output.Count -eq 1 -and [string]$output[0] -match '\A\s*([0-9]+)\s*\z') { $lastCount = [int]$Matches[1] }
         if ($lastCount -eq 1) {
             $consecutive++
             if ($consecutive -ge 3) { return }
         } else {
             $consecutive = 0
         }
-        Start-Sleep -Seconds 2
-    } while ([DateTime]::UtcNow -lt $deadline)
+        Wait-UntilNextProbe $deadline 2000
+    } while ((Get-ClockMs) -lt $deadline)
     throw "Kitsune daemon did not settle at exactly one magiskd process (last count: $lastCount)."
 }
 
@@ -916,7 +1082,7 @@ function Assert-QualifiedBoot {
     }
 
     $sanitizeOutput = @(Invoke-RootShell -Context $Context -Command "$script:RemoteSanitizer all" -Phase 'Kitsune qualification')
-    if ($sanitizeOutput -notcontains 'SANITIZE_OK mode=all recovery=/data/local/tmp/mumu-magisk-vendor-backup') {
+    if ($sanitizeOutput -cnotcontains 'SANITIZE_OK mode=all recovery=/data/local/tmp/mumu-magisk-vendor-backup') {
         throw 'The collision sanitizer did not report a successful all-mode result.'
     }
 
@@ -931,9 +1097,41 @@ function Assert-QualifiedBoot {
 
 function Get-AllInstanceInfo {
     param([Parameter(Mandatory = $true)]$Context)
-
-    $snapshot = Get-MuMuProcessSnapshot
-    return @(Get-InstanceInventoryFromDisk -Context $Context -ProcessSnapshot $snapshot)
+    $map = Get-ProcessIndex $Context (Get-MuMuProcessSnapshot)
+    $byIndex = @{}
+    # One read-only manager inventory can resolve missing/stale process
+    # metadata without issuing shell commands to any unselected guest.
+    if ($Context.Manager) {
+        $query = Invoke-Manager $Context @('info','-v','all') -TimeoutSeconds 8 -AllowFailure
+        if (Test-CommandSuccess $query) {
+            $state = Convert-ManagerJson $query 'MuMu inventory'
+            $rows = if ($state.PSObject.Properties['index']) { $state } else { $state.PSObject.Properties.Value }
+            foreach ($row in $rows) {
+                if ([string]$row.index -notmatch '^[0-9]+$') { continue }
+                if ($byIndex.ContainsKey([string]$row.index)) { throw "Ambiguous Manager index $($row.index)" }
+                $byIndex[[string]$row.index] = $row
+            }
+        }
+    }
+    foreach ($item in (Get-DiskInstances $Context | Sort-Object { [int]$_.index })) {
+        $info = Get-RuntimeInfo $Context $item $map -SelectionOnly
+        $row = $byIndex[$item.index]
+        if ($row -and $row.is_process_started -is [bool] -and $row.is_android_started -is [bool]) {
+            if ($row.is_process_started -or $row.is_android_started) {
+                $info.is_process_started = $true
+            } elseif ($row.info_source -eq 'rpc') {
+                $info.is_process_started = $false
+                $info.headless_pid = $info.pid = 0
+            }
+            $byIndex.Remove($item.index)
+        }
+        $info
+    }
+    foreach ($row in $byIndex.Values) {
+        if ($row.is_process_started -or $row.is_android_started) {
+            throw "Running index $($row.index) has no matching instance folder. Select --instance explicitly."
+        }
+    }
 }
 
 function Get-LastLaunchedInstanceFromLogs {
@@ -945,7 +1143,7 @@ function Get-LastLaunchedInstanceFromLogs {
     if (-not (Test-Path -LiteralPath $logRoot -PathType Container)) { return $null }
 
     $logs = @(Get-ChildItem -LiteralPath $logRoot -Filter 'nx_main*.log' -File -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTimeUtc -Descending)
+        Sort-Object LastWriteTimeUtc, Name -Descending)
     foreach ($log in $logs) {
         $lines = @(Get-Content -LiteralPath $log.FullName -Tail 10000 -ErrorAction SilentlyContinue)
         for ($lineIndex = $lines.Count - 1; $lineIndex -ge 0; $lineIndex--) {
@@ -968,22 +1166,8 @@ function Resolve-TargetInstance {
         [bool]$_.is_process_started -or [bool]$_.is_android_started -or [int]$_.headless_pid -gt 0
     })
     if ($active.Count -gt 0) {
-        $ranked = @($active | ForEach-Object {
-            $started = [DateTime]::MinValue
-            foreach ($processId in @($_.pid, $_.headless_pid) | Where-Object { [int]$_ -gt 0 } | Select-Object -Unique) {
-                try {
-                    $candidateStart = (Get-Process -Id ([int]$processId) -ErrorAction Stop).StartTime
-                    if ($candidateStart -gt $started) { $started = $candidateStart }
-                } catch { }
-            }
-            [pscustomobject]@{
-                Info       = $_
-                Started    = $started
-                LastLaunch = [int64]$_.last_launch_timestamp
-                Created    = [int64]$_.created_timestamp
-            }
-        } | Sort-Object Started, LastLaunch, Created -Descending)
-        $selected = $ranked[0].Info
+        $ranked = @($active | Sort-Object started, last_launch_timestamp, created_timestamp, @{Expression={ [int]$_.index }} -Descending)
+        $selected = $ranked[0]
         if ([string]$selected.android_version -ne '12.0') {
             throw "The most recently started MuMu instance is $($selected.name) (index $($selected.index)), but it uses Android $($selected.android_version). This workflow currently supports Android 12 only."
         }
@@ -992,8 +1176,8 @@ function Resolve-TargetInstance {
     }
 
     $timestamped = @($instances | Where-Object { [int64]$_.last_launch_timestamp -gt 0 } |
-        Sort-Object { [int64]$_.last_launch_timestamp } -Descending)
-    if ($timestamped.Count -gt 0) {
+        Sort-Object last_launch_timestamp, created_timestamp, @{Expression={ [int]$_.index }} -Descending)
+    if ($timestamped.Count -gt 0 -and ($timestamped.Count -eq 1 -or $timestamped[0].last_launch_timestamp -ne $timestamped[1].last_launch_timestamp)) {
         $selected = $timestamped[0]
         if ([string]$selected.android_version -ne '12.0') {
             throw "The most recently launched MuMu instance is $($selected.name) (index $($selected.index)), but it uses Android $($selected.android_version). This workflow currently supports Android 12 only."
@@ -1030,6 +1214,16 @@ function Resolve-TargetInstance {
     return $choice
 }
 
+function Assert-ManagerIdentity {
+    param($Context)
+    $disk = Get-SelectedInstance $Context -Refresh
+    $info = Get-ManagerRuntime $Context
+    if ([string]$info.index -cne $disk.index -or [string]$info.android_version -notin @('12','12.0') -or
+        ($disk.created_timestamp -gt 0 -and [string]$info.created_timestamp -ne [string]$disk.created_timestamp)) {
+        throw "Manager and disk disagree for instance $($Context.Instance). Refusing changes."
+    }
+}
+
 function New-Context {
     $install = Resolve-MuMuInstall
     $manager = Resolve-MuMuManager -InstallRoot ([string]$install.install_root)
@@ -1042,32 +1236,37 @@ function New-Context {
         $context.Instance = Resolve-TargetInstance -Context $context
         $script:Options.Instance = $context.Instance
     }
-    $info = Get-InstanceInfo -Context $context
-    if ([string]$info.android_version -ne '12.0') {
-        throw "This collision repair was verified only on MuMu Android 12; instance $($context.Instance) is Android $($info.android_version)."
-    }
+    Assert-ManagerIdentity $context
+    $selected = $context.Selected
+    Write-Step "Target $($context.Install.install_root), index $($selected.index) ($($selected.name))"
     return $context
 }
 
 function Invoke-BasePathRepair {
+    param($Context)
     Write-Step 'Checking MuMu engine/base paths before launch'
-    $results = @(Invoke-ConfigHelperJson -Action 'RepairBasePaths' -NoKill)
-    foreach ($result in $results) {
-        foreach ($basePath in @($result.engine_base_paths)) {
-            Write-Step "Base $($basePath.base_name): $($basePath.status)"
-        }
+    foreach ($basePath in (Invoke-ConfigHelper 'RepairBasePaths' $Context.Install)) {
+        Write-Step "Base $($basePath.base_name): $($basePath.status)"
+    }
+}
+
+function Assert-Android12Guest {
+    param($Context)
+    $sdk = Invoke-ManagerShell $Context 'getprop ro.build.version.sdk' -TimeoutSeconds 5
+    if (-not (Test-CommandSuccess $sdk) -or $sdk.Text -notin @('31','32')) {
+        throw "Android 12 or 12L required. The guest SDK probe returned '$($sdk.Text)'."
     }
 }
 
 function Assert-NoExistingSystemInstall {
     param([Parameter(Mandatory = $true)]$Context)
 
-    $command = 'if test -e /system/etc/init/magisk || test -e /system/etc/init/magisk.rc; then echo MUMU_SYSTEM_INSTALL_PRESENT; else echo MUMU_SYSTEM_INSTALL_ABSENT; fi'
+    $command = 'if test -e /system/etc/init/magisk || test -L /system/etc/init/magisk || test -e /system/etc/init/magisk.rc || test -L /system/etc/init/magisk.rc; then echo MUMU_SYSTEM_INSTALL_PRESENT; else echo MUMU_SYSTEM_INSTALL_ABSENT; fi'
     $result = Invoke-ManagerShell -Context $Context -Command $command -TimeoutSeconds 10 -AllowFailure
     if ($result.Output -contains 'MUMU_SYSTEM_INSTALL_PRESENT') {
         throw 'System Mode files already exist. Use Kitsune.bat finalize to finish installation, or qualify to verify an existing installation. Preparation has not changed MuMu root settings.'
     }
-    if ($result.ExitCode -ne 0 -or $result.Output -notcontains 'MUMU_SYSTEM_INSTALL_ABSENT') {
+    if (-not (Test-CommandSuccess $result) -or $result.Text -cne 'MUMU_SYSTEM_INSTALL_ABSENT') {
         throw 'Could not check for an existing System Mode installation. Preparation has not changed MuMu root settings.'
     }
 }
@@ -1080,22 +1279,47 @@ function Invoke-Prepare {
     # Inspect with the existing settings before enabling vendor root. A stopped,
     # already-rooted instance must not regain the competing MuMu root provider.
     $info = Get-InstanceInfo -Context $context
-    if (-not [bool]$info.is_android_started) {
-        Invoke-BasePathRepair
-        [void](Start-Instance -Context $context)
+    $checkedBase = $false
+    if (-not $info.is_android_started) {
+        Invoke-BasePathRepair $context
+        $checkedBase = $true
+        [void](Start-Instance $context)
     }
+    Assert-Android12Guest $context
     Assert-NoExistingSystemInstall -Context $context
-
-    Stop-Instance -Context $context
-    Invoke-BasePathRepair
-    Set-InstanceSettings -Context $context -VendorRootEnabled $true
-    [void](Start-Instance -Context $context)
+    $settings = Get-InstanceSettings $context
+    if ([string]$settings.root_permission -ne 'true' -or [string]$settings.system_disk_readonly -ne 'false') {
+        Stop-Instance $context
+        if (-not $checkedBase) { Invoke-BasePathRepair $context }
+        Assert-ManagerIdentity $context
+        Set-InstanceSettings -Context $context -VendorRootEnabled $true
+        [void](Start-Instance $context)
+        Assert-Android12Guest $context
+        Assert-NoExistingSystemInstall -Context $context
+    }
     $scriptHash = Push-Sanitizer -Context $context
     $vendorHash = Get-VendorSuSha256 -Context $context
     Write-Step "Captured this build's MuMu vendor su SHA-256: $vendorHash"
 
-    $prepareOutput = @(Invoke-VendorRootShell -Context $context -Command "$script:RemoteSanitizer prepare $vendorHash")
-    if ($prepareOutput -notcontains 'SANITIZE_OK mode=prepare recovery=/data/local/tmp/mumu-magisk-vendor-backup') {
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        try {
+            $prepareOutput = @(Invoke-VendorRootShell -Context $context -Command "$script:RemoteSanitizer prepare $vendorHash")
+            break
+        } catch {
+            # An observed first-start race can leave the vendor daemon stopped
+            # even though Manager's settings already read back correctly.
+            if ($attempt -ne 1 -or $_.Exception.Message -notmatch 'SANITIZE_REFUSED: MuMu vendor root daemon did not start') { throw }
+            Write-Step 'Vendor daemon did not settle. Retrying once after a clean cold boot.'
+            Assert-ManagerIdentity $context
+            [void](Invoke-ColdBoot $context)
+            Assert-Android12Guest $context
+            Assert-NoExistingSystemInstall $context
+            if ((Push-Sanitizer $context) -cne $scriptHash -or (Get-VendorSuSha256 $context) -cne $vendorHash) {
+                throw 'Helper or vendor identity changed after restart. Refusing recovery.'
+            }
+        }
+    }
+    if ($prepareOutput -cnotcontains 'SANITIZE_OK mode=prepare recovery=/data/local/tmp/mumu-magisk-vendor-backup') {
         throw 'Guest preparation did not finish successfully.'
     }
 
@@ -1105,7 +1329,8 @@ function Invoke-Prepare {
     Write-Host 'Preparation is complete and MuMu root is intentionally still ON.' -ForegroundColor Green
     Write-Host 'In the Kitsune window:'
     Write-Host '  1. Choose Install -> Direct Install (modify /system directly), then wait for Done.'
-    Write-Host '  2. Do not use Kitsune''s Reboot button; return to this console.'
+    Write-Host '  2. Leave Reboot untouched and return to this console.'
+    Write-Host '     If Android closes Kitsune during an update, reopen it and finish Direct Install.'
     if ($script:Options.Action -eq 'Install') {
         Write-Host '  3. Press Enter here. The helper will perform the first System Mode boot.'
     } else {
@@ -1114,6 +1339,7 @@ function Invoke-Prepare {
     Write-Host ''
     Write-Host "Verified APK SHA-256: $script:ExpectedApkSha256"
     Write-Host "Transferred sanitizer SHA-256: $scriptHash"
+    return $context
 }
 
 function Invoke-QualificationBoots {
@@ -1121,16 +1347,19 @@ function Invoke-QualificationBoots {
 
     for ($boot = 1; $boot -le $script:Options.Boots; $boot++) {
         [void](Invoke-ColdBoot -Context $Context)
+        Assert-Android12Guest $Context
         [void](Push-Sanitizer -Context $Context)
         Assert-QualifiedBoot -Context $Context -BootNumber $boot
     }
 }
 
 function Invoke-Finalize {
+    param($Context)
     Assert-Administrator
-    $context = New-Context
-    $info = Get-InstanceInfo -Context $context
-    if (-not [bool]$info.is_android_started) { [void](Start-Instance -Context $context) }
+    if (-not $Context) { $Context = New-Context }
+    else { Assert-ManagerIdentity $Context }
+    [void](Start-Instance $Context)
+    Assert-Android12Guest $Context
     [void](Push-Sanitizer -Context $context)
 
     Write-Step 'Verifying the direct-system install before disabling MuMu root'
@@ -1149,7 +1378,7 @@ function Invoke-Finalize {
     } catch {
         $disableOutput = @(Invoke-RootShell -Context $context -Command $command -Phase 'Kitsune finalize')
     }
-    if ($disableOutput -notcontains 'SANITIZE_OK mode=init-only recovery=/data/local/tmp/mumu-magisk-vendor-backup') {
+    if ($disableOutput -cnotcontains 'SANITIZE_OK mode=init-only recovery=/data/local/tmp/mumu-magisk-vendor-backup') {
         throw 'Vendor daemon preparation did not pass verification. MuMu root has not been disabled.'
     }
 
@@ -1166,17 +1395,18 @@ function Invoke-Qualify {
     Assert-Administrator
     $context = New-Context
     $settings = Get-InstanceSettings -Context $context
-    if ([string]$settings.root_permission -ne 'false') {
-        throw 'Refusing qualification while MuMu vendor root is enabled. Run the finalize action after the direct-system install.'
+    if ([string]$settings.root_permission -ne 'false' -or [string]$settings.system_disk_readonly -ne 'false') {
+        throw 'Qualification requires MuMu root off and system writable. Run finalize after the direct-system install.'
     }
     Invoke-QualificationBoots -Context $context
     Write-Host "Qualified $($script:Options.Boots) cold boot(s) for instance $($context.Instance)." -ForegroundColor Green
 }
 
 function Invoke-Install {
-    Invoke-Prepare
-    [void](Read-Host 'After Direct Install says Done, press Enter')
-    Invoke-Finalize
+    $target = Invoke-Prepare
+    $answer = Read-Host 'After Direct Install says Done, press Enter'
+    if ($null -eq $answer) { throw 'No interactive confirmation. Run finalize after Direct Install finishes.' }
+    Invoke-Finalize -Context $target
 }
 
 function Show-Help {
@@ -1214,7 +1444,7 @@ function Invoke-Main {
     switch ($script:Options.Action) {
         'Help' { Show-Help; return }
         'Install' { Invoke-Install; return }
-        'Prepare' { Invoke-Prepare; return }
+        'Prepare' { [void](Invoke-Prepare); return }
         'Finalize' { Invoke-Finalize; return }
         'Qualify' { Invoke-Qualify; return }
         default { throw "Unknown action '$($script:Options.Action)'. Use install, prepare, finalize, or qualify." }
@@ -1222,7 +1452,18 @@ function Invoke-Main {
 }
 
 try {
-    Invoke-Main @args
+    try { Invoke-Main @args }
+    finally {
+        if ($script:Upload) {
+            try {
+                $upload = $script:Upload
+                Assert-ManagerIdentity $upload.Context
+                $cleanup = 'p=' + $upload.Path + '; test ! -L "$p" && test "$(sha256sum "$p" | cut -d " " -f1)" = ' + $upload.Hash + ' && rm "$p" && echo CLEAN'
+                $cleaned = Invoke-ManagerShell $upload.Context $cleanup -TimeoutSeconds 5
+                if ($cleaned.Text -cne 'CLEAN') { throw 'Removal was not confirmed.' }
+            } catch { Write-Warning "Could not remove the verified helper at $($upload.Path). $_" }
+        }
+    }
     exit 0
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)

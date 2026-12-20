@@ -34,8 +34,18 @@ $script:Editions = @{
 }
 
 function Read-Arguments {
+    $seen = @{}
+    $help = $false
     for ($i = 0; $i -lt $args.Count; $i++) {
         $arg = [string]$args[$i]
+        $option = ([string]$args[$i]).TrimStart('-').ToLowerInvariant()
+        if (-not ([string]$args[$i]).StartsWith('-')) { $option = 'action' }
+        if ($seen[$option]) { throw "Duplicate argument: $option" }
+        $seen[$option] = $true
+        if ($option -in @('edition','install-root','registry-root','user-data-root','classes-root','output','metadata','instance','boots','apk','guest-script') -and
+            ($i + 1 -ge $args.Count -or [string]::IsNullOrWhiteSpace([string]$args[$i + 1]) -or [string]$args[$i + 1] -match '^-')) {
+            throw "Missing value for --$option."
+        }
         switch -Regex ($arg) {
             '^-{1,2}action$' {
                 if ($i + 1 -ge $args.Count) { throw 'Missing value for action.' }
@@ -98,7 +108,7 @@ function Read-Arguments {
                 continue
             }
             '^-{1,2}help$' {
-                $script:Options.Action = 'Help'
+                $help = $true
                 continue
             }
             default {
@@ -110,7 +120,11 @@ function Read-Arguments {
         }
     }
 
+    if ($help) { $script:Options.Action = 'Help' }
     $script:Options.Action = ([string]$script:Options.Action).ToLowerInvariant()
+    if ($script:Options.UserDataRoot) {
+        $script:Options.UserDataRoot = Assert-LocalPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:Options.UserDataRoot))
+    }
 
     switch ($script:Options.Edition) {
         'g' { $script:Options.Edition = 'global' }
@@ -133,6 +147,11 @@ function Write-Log {
 function Write-JsonResult {
     param($Value)
     $json = if ($Value -is [array] -and $Value.Count -eq 0) { '[]' } else { $Value | ConvertTo-Json -Depth 100 }
+    # Windows PowerShell pipes may use an OEM code page. JSON escapes are
+    # lossless for Unicode paths (including UTF-16 surrogate pairs).
+    if ($json -match '[^\x00-\x7f]') {
+        $json = [regex]::Replace($json, '[^\x00-\x7f]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+    }
     [Console]::Out.WriteLine($json)
 }
 
@@ -231,12 +250,16 @@ function Resolve-InstallRootCandidate {
         $start = Normalize-PathCandidate $fragment
         if (-not $start) { continue }
 
-        if (Test-Path -LiteralPath $start -PathType Leaf) {
+        if ($start -notmatch '^[A-Za-z]:\\') { continue }
+        if ($start -match '^(.+?\.exe)(?:"|,|\s|$)') { $start = $Matches[1] }
+        if ($start -match '["<>|?*]' -or (-not [IO.Directory]::Exists($start) -and -not [IO.File]::Exists($start))) { continue }
+        if ([IO.File]::Exists($start)) {
             $start = [System.IO.Path]::GetDirectoryName($start)
         }
 
         $current = $start
         for ($i = 0; $i -lt 8 -and -not [string]::IsNullOrWhiteSpace($current); $i++) {
+            if ($current.Length -le 3) { break }
             $vmsPath = Join-ChildPath -Path $current -Child 'vms'
             $nxMainPath = Join-ChildPath -Path $current -Child 'nx_main'
             $nxDevicePath = Join-ChildPath -Path $current -Child 'nx_device'
@@ -288,68 +311,58 @@ function Get-InstallConfigCandidates {
     return @($result | Select-Object -Unique)
 }
 
+function Assert-LocalPath {
+    param([string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Substring(2) -match '[:*?"<>|]' -or
+        $Path -match '[. ](?:[\\/]|$)') { throw "Expected an absolute local path without ambiguous components: $Path" }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full.Length -le 3) { throw "A drive root is not a MuMu directory: $Path" }
+    return $full
+}
+
+function Assert-NoLinks {
+    param([string]$Path, [string]$StopAt)
+    # Inspect the entire path, including junctions in intermediate directories.
+    $current = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    while ($current.Length -gt 3 -and $current -ne $StopAt) {
+        $item = [IO.FileInfo]::new($current)
+        $attributes = $item.Attributes
+        if ([int]$attributes -ne -1 -and ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to follow a link or reparse point: $current"
+        }
+        $current = [IO.Path]::GetDirectoryName($current)
+    }
+}
+
 function Resolve-MuMuVmsPath {
     param([string]$InstallRoot)
-
-    $candidates = New-Object System.Collections.Generic.List[object]
+    Assert-NoLinks $InstallRoot
+    $paths = @{}
     foreach ($configPath in (Get-InstallConfigCandidates -InstallRoot $InstallRoot)) {
-        try {
-            $json = [System.IO.File]::ReadAllText($configPath) | ConvertFrom-Json
-            $enginesProperty = $json.PSObject.Properties['engines']
-            if (-not $enginesProperty) { continue }
-
-            foreach ($engineProperty in $enginesProperty.Value.PSObject.Properties) {
-                $vmsProperty = $engineProperty.Value.PSObject.Properties['vms']
-                if (-not $vmsProperty) { continue }
-                $installDirProperty = $vmsProperty.Value.PSObject.Properties['install_dir']
-                if (-not $installDirProperty) { continue }
-
-                $configuredPath = Normalize-PathCandidate ([string]$installDirProperty.Value)
-                if ([string]::IsNullOrWhiteSpace($configuredPath)) { continue }
-                if (-not [System.IO.Path]::IsPathRooted($configuredPath)) {
-                    $configuredPath = Join-ChildPath -Path $InstallRoot -Child $configuredPath
-                }
-                if (-not (Test-Path -LiteralPath $configuredPath -PathType Container)) { continue }
-
-                $fullPath = [System.IO.Path]::GetFullPath($configuredPath).TrimEnd('\')
-                $instanceCount = @(
-                    Get-ChildItem -LiteralPath $fullPath -Directory -ErrorAction SilentlyContinue |
-                        Where-Object { $_.Name -notmatch '-base$' -and (Test-Path -LiteralPath (Join-ChildPath $_.FullName 'configs') -PathType Container) }
-                ).Count
-                [void]$candidates.Add([pscustomobject]@{
-                    path           = $fullPath
-                    instance_count = $instanceCount
-                    configured     = $true
-                })
+        Assert-NoLinks $configPath $InstallRoot
+        $config = Read-JsonFile $configPath
+        if ($null -eq $config.engines) { continue }
+        foreach ($entry in $config.engines.PSObject.Properties) {
+            $engine = $entry.Value
+            if ($engine.player.android_version -and [string]$engine.player.android_version -notmatch '^12(?:\.0)?$') { continue }
+            if ($null -eq $engine.vms.install_dir) { continue }
+            $dir = Normalize-PathCandidate $engine.vms.install_dir
+            if (-not $dir) { throw "Invalid VMS path in $configPath" }
+            if (-not [IO.Path]::IsPathRooted($dir)) { $dir = [IO.Path]::Combine($InstallRoot, $dir) }
+            $full = Assert-LocalPath $dir
+            if (-not $full.StartsWith($InstallRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Configured VMS directory is outside this installation: $full"
             }
-        } catch {
-            Write-Log "Ignoring unreadable MuMu install config '$configPath': $($_.Exception.Message)"
+            Assert-NoLinks $full $InstallRoot
+            if (-not [IO.Directory]::Exists($full)) { throw "Configured VMS directory is missing: $full" }
+            $paths[$full] = $true
         }
     }
-
-    $fallback = Join-ChildPath -Path $InstallRoot -Child 'vms'
-    if (Test-Path -LiteralPath $fallback -PathType Container) {
-        $fallback = [System.IO.Path]::GetFullPath($fallback).TrimEnd('\')
-        $instanceCount = @(
-            Get-ChildItem -LiteralPath $fallback -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -notmatch '-base$' -and (Test-Path -LiteralPath (Join-ChildPath $_.FullName 'configs') -PathType Container) }
-        ).Count
-        [void]$candidates.Add([pscustomobject]@{
-            path           = $fallback
-            instance_count = $instanceCount
-            configured     = $false
-        })
-    }
-
-    $selected = @(
-        $candidates |
-            Group-Object { $_.path.ToLowerInvariant() } |
-            ForEach-Object { $_.Group | Sort-Object instance_count, configured -Descending | Select-Object -First 1 } |
-            Sort-Object instance_count, configured -Descending
-    ) | Select-Object -First 1
-
-    if ($selected) { return $selected.path }
-    return $null
+    if ($paths.Count -gt 1) { throw "Ambiguous Android 12 VMS directories at $InstallRoot." }
+    if ($paths.Count -eq 1) { return @($paths.Keys)[0] }
+    $fallback = [IO.Path]::Combine($InstallRoot, 'vms')
+    Assert-NoLinks $fallback $InstallRoot
+    if ([IO.Directory]::Exists($fallback)) { return $fallback }
 }
 
 function New-InstallObject {
@@ -387,8 +400,17 @@ function Add-InstallCandidate {
     )
 
     $editionInfo = $script:Editions[$Edition]
-    $root = Resolve-InstallRootCandidate -Candidate $Candidate -EditionInfo $editionInfo
+    if ($Source -eq 'install-root argument') {
+        $root = Assert-LocalPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Candidate))
+        if (-not [IO.Directory]::Exists($root)) { throw "MuMu install directory does not exist: $root" }
+    } else {
+        $root = Resolve-InstallRootCandidate -Candidate $Candidate -EditionInfo $editionInfo
+    }
     if (-not $root) { return }
+    $root = Assert-LocalPath $root
+    $leaf = [IO.Path]::GetFileName($root)
+    if (($leaf -match '^MuMuPlayerGlobal(?:-|$)' -and $Edition -ne 'global') -or
+        ($leaf -match '^MuMuPlayer(?:-|$)' -and $Edition -ne 'chinese')) { return }
     foreach ($existing in $List) {
         if ([string]::Equals($existing.install_root, $root, [StringComparison]::OrdinalIgnoreCase)) { return }
     }
@@ -398,41 +420,36 @@ function Add-InstallCandidate {
     }
 }
 
-function Get-PropertyValue {
-    param(
-        $Object,
-        [string]$Name
-    )
-
-    if ($null -eq $Object) { return $null }
-    $property = $Object.PSObject.Properties[$Name]
-    if ($property) { return $property.Value }
-    return $null
-}
-
-function Test-UninstallEntryMatchesEdition {
-    param(
-        $Entry,
-        [string]$KeyName,
-        [string]$Edition
-    )
-
-    $displayName = [string](Get-PropertyValue -Object $Entry -Name 'DisplayName')
-    $combined = "$KeyName $displayName"
-
-    if ($Edition -eq 'global') {
-        return ($combined -match 'MuMuPlayerGlobal|MuMu.*Global')
+function Get-UninstallEntries {
+    # Enumerate each uninstall key once per operation. Fetch additional values
+    # only for potential MuMu entries and release registry handles promptly.
+    foreach ($path in (Get-UninstallRoots)) {
+        $root = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        if (-not $root) { continue }
+        if ($root -isnot [Microsoft.Win32.RegistryKey]) { throw "Expected an uninstall registry key: $path" }
+        try {
+            foreach ($name in $root.GetSubKeyNames()) {
+                try { $entry = $root.OpenSubKey($name) }
+                catch [UnauthorizedAccessException] { continue }
+                catch [Security.SecurityException] { continue }
+                if (-not $entry) { continue }
+                try {
+                    $description = "$name $($entry.GetValue('DisplayName'))"
+                    if ($description -notmatch 'MuMu') { continue }
+                    [pscustomobject]@{
+                        edition = if ($description -match 'MuMu.*Global') { 'global' } else { 'chinese' }
+                        version = $entry.GetValue('DisplayVersion')
+                        source = "uninstall registry: $path\$name"
+                        paths = @($entry.GetValue('InstallLocation'), $entry.GetValue('DisplayIcon'), $entry.GetValue('UninstallString'))
+                    }
+                } finally { $entry.Dispose() }
+            }
+        } finally { $root.Dispose() }
     }
-
-    if ($combined -match 'MuMuPlayerGlobal|MuMu.*Global') {
-        return $false
-    }
-
-    return ($combined -match 'MuMu|Netease')
 }
 
 function Get-InstallCandidatesForEdition {
-    param([string]$Edition)
+    param([string]$Edition, [object[]]$Entries)
 
     $candidates = New-Object System.Collections.Generic.List[object]
     $editionInfo = $script:Editions[$Edition]
@@ -442,28 +459,11 @@ function Get-InstallCandidatesForEdition {
         return $candidates
     }
 
-    foreach ($root in (Get-UninstallRoots)) {
-        $directKey = Join-ChildPath -Path $root -Child $editionInfo.KeyName
-        if (Test-Path -LiteralPath $directKey) {
-            $props = Get-ItemProperty -LiteralPath $directKey -ErrorAction SilentlyContinue
-            $installLocation = [string](Get-PropertyValue -Object $props -Name 'InstallLocation')
-            $displayVersion = [string](Get-PropertyValue -Object $props -Name 'DisplayVersion')
-            Add-InstallCandidate -List $candidates -Edition $Edition -Candidate $installLocation -DisplayVersion $displayVersion -Source "uninstall registry direct: $directKey"
-        }
-
-        if (Test-Path -LiteralPath $root) {
-            foreach ($key in (Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
-                $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
-                if (-not (Test-UninstallEntryMatchesEdition -Entry $props -KeyName $key.PSChildName -Edition $Edition)) {
-                    continue
-                }
-
-                $displayVersion = [string](Get-PropertyValue -Object $props -Name 'DisplayVersion')
-                foreach ($propertyName in @('InstallLocation', 'DisplayIcon', 'UninstallString')) {
-                    $value = [string](Get-PropertyValue -Object $props -Name $propertyName)
-                    Add-InstallCandidate -List $candidates -Edition $Edition -Candidate $value -DisplayVersion $displayVersion -Source "uninstall registry scan: $($key.PSPath)"
-                }
-            }
+    foreach ($entry in $Entries) {
+        if ($entry.edition -ne $Edition) { continue }
+        foreach ($value in $entry.paths) {
+            if ($value -isnot [string] -or -not $value) { continue }
+            Add-InstallCandidate -List $candidates -Edition $Edition -Candidate $value -DisplayVersion $entry.version -Source $entry.source
         }
     }
 
@@ -485,7 +485,9 @@ function Get-InstallCandidatesForEdition {
             $props = Get-ItemProperty -LiteralPath $item.PSPath -ErrorAction SilentlyContinue
             foreach ($property in $props.PSObject.Properties) {
                 if ($property.Name -match '^PS') { continue }
-                if ($property.Value -is [string]) {
+                $description = "$($item.Name) $($property.Value)"
+                if ($property.Value -is [string] -and $description -match 'MuMu' -and
+                    (($description -match 'MuMu.*Global') -eq ($Edition -eq 'global'))) {
                     Add-InstallCandidate -List $candidates -Edition $Edition -Candidate $property.Value -DisplayVersion $null -Source "Netease registry: $($item.PSPath)"
                 }
             }
@@ -520,26 +522,38 @@ function Select-UniqueInstalls {
         }
     }
 
-    return $result
+    return $result | Sort-Object @{Expression={ if ($_.edition -eq 'global') { 0 } else { 1 } }}, install_root
 }
 
 function Find-MuMuInstall {
     param([string]$Edition)
 
+    $entries = if (-not $script:Options.InstallRoot) { @(Get-UninstallEntries) }
+    if ($script:Options.InstallRoot -and $Edition -in @('auto', 'all')) {
+        $leaf = [IO.Path]::GetFileName($script:Options.InstallRoot.TrimEnd('\','/'))
+        if ($leaf -match '^MuMuPlayer(?:-|$)') { $Edition = 'chinese' }
+        elseif ($leaf -notmatch '^MuMuPlayerGlobal(?:-|$)') {
+            $resolved = Assert-LocalPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:Options.InstallRoot))
+            $vms = Resolve-MuMuVmsPath $resolved
+            if ($vms -and [IO.Directory]::GetDirectories($vms,'MuMuPlayer-*').Length -and
+                -not [IO.Directory]::GetDirectories($vms,'MuMuPlayerGlobal-*').Length) { $Edition = 'chinese' }
+            else { $Edition = 'global' }
+        }
+    }
     if ($Edition -eq 'auto') {
-        $globalInstalls = @(Select-UniqueInstalls -Candidates (Get-InstallCandidatesForEdition -Edition 'global'))
+        $globalInstalls = @(Select-UniqueInstalls -Candidates (Get-InstallCandidatesForEdition -Entries $entries -Edition 'global'))
         if ($globalInstalls.Count -gt 0) { return $globalInstalls }
-        return @(Select-UniqueInstalls -Candidates (Get-InstallCandidatesForEdition -Edition 'chinese'))
+        return @(Select-UniqueInstalls -Candidates (Get-InstallCandidatesForEdition -Entries $entries -Edition 'chinese'))
     }
 
     if ($Edition -eq 'all') {
         $all = New-Object System.Collections.Generic.List[object]
-        foreach ($install in (Get-InstallCandidatesForEdition -Edition 'global')) { [void]$all.Add($install) }
-        foreach ($install in (Get-InstallCandidatesForEdition -Edition 'chinese')) { [void]$all.Add($install) }
+        foreach ($install in (Get-InstallCandidatesForEdition -Entries $entries -Edition 'global')) { [void]$all.Add($install) }
+        foreach ($install in (Get-InstallCandidatesForEdition -Entries $entries -Edition 'chinese')) { [void]$all.Add($install) }
         return @(Select-UniqueInstalls -Candidates $all)
     }
 
-    return @(Select-UniqueInstalls -Candidates (Get-InstallCandidatesForEdition -Edition $Edition))
+    return @(Select-UniqueInstalls -Candidates (Get-InstallCandidatesForEdition -Entries $entries -Edition $Edition))
 }
 
 function Test-PathIsUnderRoot {
@@ -562,436 +576,374 @@ function Test-PathIsUnderRoot {
 }
 
 function Stop-MuMuProcesses {
-    param([object[]]$Installs = @())
-
-    $rootPrefixes = @(
-        $Installs |
-            Where-Object { $_ -and $_.install_root } |
-            ForEach-Object { [System.IO.Path]::GetFullPath($_.install_root).TrimEnd('\') + '\' }
-    )
-
-    $serviceNames = @(
-        'MuMuPlayerService',
-        'MuMuVMMSVC',
-        'MuMuVMMService',
-        'MuMuNxService',
-        'MuMuRemoteService',
-        'MumuRemoteHealthd',
-        'NemuSVC',
-        'NemuService'
-    )
-
-    $servicesToStop = @{}
-    foreach ($serviceName in $serviceNames) {
-        $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
-        if ($service) {
-            $servicesToStop[$service.Name] = $true
-        }
-    }
-
-    if ($rootPrefixes.Count -gt 0) {
-        Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
-            Where-Object { Test-PathIsUnderRoot -Path ($_.PathName -replace '^"', '') -RootPrefixes $rootPrefixes } |
-            ForEach-Object { $servicesToStop[$_.Name] = $true }
-    }
-
-    foreach ($serviceName in $servicesToStop.Keys) {
-        $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
-        if ($service -and $service.Status -ne 'Stopped') {
-            Write-Log "Stopping service: $serviceName"
-            Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    $processNames = @(
-        'MuMuVMMHeadless',
-        'MuMuPlayer',
-        'MuMuPlayerService',
-        'MuMuVMMSVC',
-        'MuMuMultiPlayer',
-        'MuMuManager',
-        'MuMuNxMain',
-        'MuMuNxDevice',
-        'MuMuNxService',
-        'MuMuNxUpdater',
-        'MuMuRemoteBackend',
-        'MumuRemoteHealthd',
-        'MuMuRemoteService',
-        'MuMuVMMVBoxHeadless',
-        'NemuPlayer',
-        'NemuHeadless',
-        'NemuLauncher',
-        'NemuMultiPlayer',
-        'NemuService',
-        'NemuSVC',
-        'NemuVMMHeadless'
-    )
-
-    $stoppedPids = @{}
-    foreach ($process in (Get-Process -Name $processNames -ErrorAction SilentlyContinue)) {
-        if ($stoppedPids.ContainsKey($process.Id)) { continue }
-        Write-Log "Stopping process: $($process.ProcessName) ($($process.Id))"
-        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-        $stoppedPids[$process.Id] = $true
-    }
-
-    if ($rootPrefixes.Count -gt 0) {
-        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object { Test-PathIsUnderRoot -Path $_.ExecutablePath -RootPrefixes $rootPrefixes } |
-            ForEach-Object {
-                $processId = [int]$_.ProcessId
-                if ($stoppedPids.ContainsKey($processId)) { return }
-                Write-Log "Stopping MuMu install process: $($_.Name) ($processId)"
-                Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
-                $stoppedPids[$processId] = $true
+    param([object[]]$Installs)
+    $prefixes = @(foreach ($install in $Installs) { (Assert-LocalPath $install.install_root) + '\' })
+    if (-not $prefixes.Count) { throw 'Cannot stop processes without a verified installation.' }
+    # Use the same process object for the path check and stop. A name alone
+    # never establishes ownership of another installation's player or VM.
+    $processes = @(Get-Process -Name 'MuMu*','Nemu*' -ErrorAction SilentlyContinue)
+    try {
+        foreach ($process in $processes) {
+            if (-not (Test-PathIsUnderRoot $process.Path $prefixes)) { continue }
+            if ($process.ProcessName -match 'Updater|setup') { throw "Wait for $($process.ProcessName) to finish and retry." }
+            if ($process.ProcessName -match 'NxDevice|Headless') {
+                throw 'Shut down active MuMu guests in Multi-Instance Manager and retry. No virtual machine was force-stopped.'
             }
+        }
+        $services = Get-CimInstance Win32_Service -Filter "State <> 'Stopped'" -OperationTimeoutSec 10 -ErrorAction Stop
+        foreach ($service in $services) {
+            if ($service.Name -notmatch '^(?:MuMu|Nemu)[a-z0-9_.-]*$' -or $service.PathName -notmatch '^"?([^"]+?\.exe)(?:"|\s|$)') { continue }
+            $exe = [IO.Path]::GetFullPath($Matches[1])
+            if (-not (Test-PathIsUnderRoot $exe $prefixes)) { continue }
+            Write-Log "Stopping service $($service.Name)"
+            $controller = Get-Service -Name $service.Name -ErrorAction Stop
+            try {
+                if ($controller.Status -ne 'Stopped') {
+                    if (@($controller.DependentServices | Where-Object Status -ne Stopped).Count) { throw "Close dependent services before stopping $($service.Name)." }
+                    $controller.Stop()
+                    $controller.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+                }
+            } finally { $controller.Dispose() }
+        }
+        foreach ($process in $processes) {
+            if (-not (Test-PathIsUnderRoot $process.Path $prefixes)) { continue }
+            Write-Log "Stopping $($process.ProcessName) ($($process.Id))"
+            try { Stop-Process -InputObject $process -Force -ErrorAction Stop }
+            catch { if (-not $process.HasExited) { throw } }
+            if (-not $process.WaitForExit(5000)) { throw "Could not stop $($process.ProcessName)." }
+        }
+    } finally { foreach ($process in $processes) { $process.Dispose() } }
+}
+
+function New-ChangePlan {
+    return @{
+        Files = [Collections.Generic.List[object]]::new()
+        Registry = [Collections.Generic.List[object]]::new()
+        Junctions = [Collections.Generic.List[object]]::new()
+        Seen = @{}
     }
 }
 
-function Get-JsonNode {
-    param(
-        $Root,
-        [string[]]$Path
-    )
-
-    $current = $Root
-    foreach ($part in $Path) {
-        if ($null -eq $current) { return $null }
-        $property = $current.PSObject.Properties[$part]
-        if (-not $property) { return $null }
-        $current = $property.Value
-    }
-
-    return $current
+function Write-NewFile {
+    param([string]$Path, [byte[]]$Bytes)
+    $stream = [IO.File]::Open($Path, 'CreateNew', 'Write', 'None')
+    try {
+        $stream.Write($Bytes, 0, $Bytes.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
 }
 
-function Set-JsonValueIfExists {
-    param(
-        $Root,
-        [string[]]$Path,
-        $Value
-    )
-
-    if ($Path.Count -lt 1) {
-        throw 'JSON path must include at least one segment.'
+function Assert-FileUnchanged {
+    param($Item)
+    Assert-NoLinks $Item.Path
+    if ($null -eq $Item.Original) {
+        if ([IO.File]::Exists($Item.Path) -or [IO.Directory]::Exists($Item.Path)) { throw "Target appeared during preflight: $($Item.Path)" }
+    } elseif (-not [Linq.Enumerable]::SequenceEqual([byte[]]$Item.Original, [IO.File]::ReadAllBytes($Item.Path))) {
+        throw "File changed during preflight. Close MuMu and retry: $($Item.Path)"
     }
+}
 
-    $parentPath = @()
-    if ($Path.Count -gt 1) {
-        $parentPath = $Path[0..($Path.Count - 2)]
+function Invoke-ChangePlan {
+    param($Plan, [object[]]$Installs)
+    if ($script:Options.DryRun -or -not ($Plan.Files.Count + $Plan.Registry.Count + $Plan.Junctions.Count)) { return }
+    # Serialize commits from independent launchers in this logon session.
+    # Optimistic byte checks below still detect writes by MuMu itself.
+    $mutex = [Threading.Mutex]::new($false,'Local\MuMuMagisk1Click-FileCommit')
+    $owned = $false
+    try {
+        try { $owned = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $owned = $true }
+        if (-not $owned) { throw 'Another update is writing files. Wait for completion and retry.' }
+        Submit-ChangePlan $Plan $Installs
+    } finally {
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
     }
+}
 
-    $parent = $Root
-    if ($parentPath.Count -gt 0) {
-        $parent = Get-JsonNode -Root $Root -Path $parentPath
+function Submit-ChangePlan {
+    param($Plan,[object[]]$Installs)
+    $applied = [Collections.Generic.List[object]]::new()
+    $created = [Collections.Generic.List[object]]::new()
+    $registry = [Collections.Generic.List[object]]::new()
+    $complete = $false
+    try {
+        if ($Installs -and -not $script:Options.NoKill) { Stop-MuMuProcesses -Installs $Installs }
+        foreach ($item in $Plan.Files) {
+            Assert-FileUnchanged $item
+            if ($item.Source) { continue }
+            $item.Source = $item.Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+            Write-NewFile $item.Source $item.Bytes
+            if ($item.Backup) {
+                $backup = $item.Path + '.bak'
+                Assert-NoLinks $backup
+                $tmp = $item.Source + '.bak'
+                try {
+                    Write-NewFile $tmp $item.Original
+                    [IO.File]::Move($tmp, $backup)
+                } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+            }
+        }
+        foreach ($entry in $Plan.Junctions) {
+            Assert-NoLinks $entry.actual_dir
+            Assert-NoLinks $entry.expected_dir
+            if (-not (Test-VdiImageFile "$($entry.actual_dir)\system.vdi")) { throw "Invalid VDI at $($entry.actual_dir)" }
+            $null = New-Item -ItemType Junction -Path $entry.expected_dir -Target $entry.actual_dir -ErrorAction Stop
+            $created.Add($entry)
+            Assert-BaseJunction $entry.expected_dir $entry.actual_dir
+            $entry.status = 'created-junction'
+            $entry.changed = $true
+        }
+        foreach ($item in $Plan.Files) {
+            Assert-FileUnchanged $item
+            if ($null -ne $item.Original) {
+                $item.Rollback = $item.Path + '.' + [guid]::NewGuid().ToString('N') + '.backup'
+                try { [IO.File]::Replace($item.Source, $item.Path, $item.Rollback) }
+                catch {
+                    if ([IO.File]::Exists($item.Rollback)) { $applied.Add($item) }
+                    throw
+                }
+            } else {
+                [IO.File]::Move($item.Source, $item.Path)
+            }
+            $applied.Add($item)
+        }
+        foreach ($entry in $Plan.Registry) {
+            $key = Get-Item -LiteralPath $entry.key
+            if ($key.GetValue('', $null) -cne $entry.old_value -or
+                $key.GetValue($script:AssociationBackupValueName, $null) -cne $entry.backup_value) {
+                throw "Association changed during setup: $($entry.extension)"
+            }
+            $registry.Add($entry)
+            if (-not $entry.restore) {
+                Set-ItemProperty -LiteralPath $entry.key -Name $script:AssociationBackupValueName -Value $entry.old_value
+            }
+            Set-RegistryDefaultValue $entry.key $entry.new_value
+            if ($entry.restore) { Remove-ItemProperty -LiteralPath $entry.key -Name $script:AssociationBackupValueName }
+        }
+        $complete = $true
+    } finally {
+        if (-not $complete) {
+            for ($i = $registry.Count - 1; $i -ge 0; $i--) {
+                $entry = $registry[$i]
+                try {
+                    $key = Get-Item -LiteralPath $entry.key
+                    if ($key.GetValue('') -ceq $entry.new_value) { Set-RegistryDefaultValue $entry.key $entry.old_value }
+                    if ($null -ne $entry.backup_value) {
+                        Set-ItemProperty -LiteralPath $entry.key -Name $script:AssociationBackupValueName -Value $entry.backup_value
+                    } elseif ($key.GetValue($script:AssociationBackupValueName, $null) -ceq $entry.old_value) {
+                        Remove-ItemProperty -LiteralPath $entry.key -Name $script:AssociationBackupValueName
+                    }
+                } catch { [Console]::Error.WriteLine("Registry rollback failed at $($entry.key): $_") }
+            }
+            for ($i = $applied.Count - 1; $i -ge 0; $i--) {
+                $item = $applied[$i]
+                try {
+                    Assert-NoLinks $item.Path
+                    if ([IO.File]::Exists($item.Path) -and -not [Linq.Enumerable]::SequenceEqual([byte[]]$item.Bytes, [IO.File]::ReadAllBytes($item.Path))) {
+                        throw 'Destination changed externally.'
+                    }
+                    if (-not $item.Rollback) { [IO.File]::Delete($item.Path) }
+                    elseif ([IO.File]::Exists($item.Path)) {
+                        [IO.File]::Replace($item.Rollback, $item.Path, [Management.Automation.Language.NullString]::Value)
+                    } else { [IO.File]::Move($item.Rollback, $item.Path) }
+                } catch { [Console]::Error.WriteLine("Rollback failed for $($item.Path). Preserve $($item.Rollback) for recovery. $_") }
+            }
+            for ($i = $created.Count - 1; $i -ge 0; $i--) {
+                $entry = $created[$i]
+                try {
+                    Assert-BaseJunction $entry.expected_dir $entry.actual_dir
+                    [IO.Directory]::Delete($entry.expected_dir)
+                } catch { [Console]::Error.WriteLine("Check junction $($entry.expected_dir) manually. $_") }
+            }
+        }
+        foreach ($item in $Plan.Files) {
+            try {
+                if ($item.Source -and [IO.File]::Exists($item.Source)) { [IO.File]::Delete($item.Source) }
+                if ($complete -and $item.Rollback) { [IO.File]::Delete($item.Rollback) }
+            } catch { [Console]::Error.WriteLine("Could not clean staging files for $($item.Path): $_") }
+        }
     }
-
-    if ($null -eq $parent) {
-        return [pscustomobject]@{ found = $false; changed = $false; old_value = $null; new_value = $Value }
-    }
-
-    $leaf = $Path[$Path.Count - 1]
-    $property = $parent.PSObject.Properties[$leaf]
-    if (-not $property) {
-        return [pscustomobject]@{ found = $false; changed = $false; old_value = $null; new_value = $Value }
-    }
-
-    $oldValue = $property.Value
-    $newValue = $Value
-    if ($oldValue -is [bool] -and $Value -is [string]) {
-        if ($Value -ieq 'true') { $newValue = $true }
-        if ($Value -ieq 'false') { $newValue = $false }
-    }
-
-    $oldComparable = [string]$oldValue
-    $newComparable = [string]$newValue
-    if ($oldComparable -cne $newComparable) {
-        Add-Member -InputObject $parent -NotePropertyName $leaf -NotePropertyValue $newValue -Force
-        return [pscustomobject]@{ found = $true; changed = $true; old_value = $oldValue; new_value = $newValue }
-    }
-
-    return [pscustomobject]@{ found = $true; changed = $false; old_value = $oldValue; new_value = $newValue }
 }
 
 function Read-JsonFile {
-    param([string]$Path)
-
-    # MuMu writes UTF-8 without a BOM; Windows PowerShell otherwise assumes ANSI.
-    $text = [System.IO.File]::ReadAllText($Path)
-    if ([string]::IsNullOrWhiteSpace($text)) {
-        throw "JSON file is empty: $Path"
-    }
-
-    return $text | ConvertFrom-Json
+    param([string]$Path, [byte[]]$Bytes)
+    if ($null -eq $Bytes) { $Bytes = [IO.File]::ReadAllBytes($Path) }
+    try {
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes).TrimStart([char]0xFEFF)
+        if ($text -notmatch '^\s*\{' -or $text -notmatch '\}\s*\z') { throw 'Expected a JSON object.' }
+        if ($PSVersionTable.PSVersion -ge [version]'7.5') {
+            $value = ConvertFrom-Json -InputObject $text -DateKind String
+        } else {
+            $value = ConvertFrom-Json -InputObject $text
+        }
+        if ($value -isnot [pscustomobject]) { throw 'Expected one JSON object.' }
+        return $value
+    } catch { throw "Invalid JSON in $Path. $($_.Exception.Message)" }
 }
 
 function Write-JsonFile {
-    param(
-        [string]$Path,
-        $Json
-    )
-
-    $jsonText = $Json | ConvertTo-Json -Depth 100
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $temporaryPath = $Path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
-    try {
-        [System.IO.File]::WriteAllText($temporaryPath, $jsonText + [Environment]::NewLine, $utf8NoBom)
-        # Replace only after serialization and the complete write succeed.
-        [System.IO.File]::Replace($temporaryPath, $Path, [System.Management.Automation.Language.NullString]::Value)
-    } finally {
-        if ([System.IO.File]::Exists($temporaryPath)) { [System.IO.File]::Delete($temporaryPath) }
+    param([string]$Path, $Json, $Plan, [byte[]]$Original, [switch]$Backup)
+    $standalone = $null -eq $Plan
+    if ($standalone) {
+        $Plan = New-ChangePlan
+        $Original = [IO.File]::ReadAllBytes($Path)
     }
-}
-
-function Backup-File {
-    param([string]$Path)
-
-    $backupPath = "$Path.bak"
-    if (-not (Test-Path -LiteralPath $backupPath)) {
-        Copy-Item -LiteralPath $Path -Destination $backupPath -Force
-    }
+    $text = ConvertTo-Json -InputObject $Json -Depth 100 -WarningAction Stop
+    $Plan.Files.Add(@{
+        Path = $Path; Bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($text + [Environment]::NewLine)
+        Original = $Original; Backup = $Backup.IsPresent
+    })
+    if ($standalone) { Invoke-ChangePlan $Plan }
 }
 
 function Invoke-JsonPatchFile {
-    param(
-        [string]$Path,
-        [scriptblock]$Patch
-    )
-
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return [pscustomobject]@{
-            file          = $Path
-            exists        = $false
-            changed       = $false
-            would_change  = $false
-            changes       = @()
-            missing_paths = @()
-        }
+    param([string]$Path, [scriptblock]$Patch, $Plan, [switch]$Required, [switch]$Restore)
+    $standalone = $null -eq $Plan
+    if ($standalone) { $Plan = New-ChangePlan }
+    $backup = "$Path.bak"
+    $source = if ($Restore) { $backup } else { $Path }
+    $result = [pscustomobject]@{
+        file=$Path; exists=$false; changed=$false; would_change=$false; changes=@(); missing_paths=@()
     }
-
-    $json = Read-JsonFile -Path $Path
+    if ($Plan.Seen.ContainsKey($Path)) { return $result }
+    $Plan.Seen[$Path] = $true
+    Assert-NoLinks $source
+    if (-not [IO.File]::Exists($source)) {
+        if (($Required -and -not $Restore) -or [IO.Directory]::Exists($source)) { throw "Missing or invalid config file: $source" }
+        return $result
+    }
+    $result.exists = $true
+    $bytes = [IO.File]::ReadAllBytes($source)
+    $json = Read-JsonFile $source $bytes
     try {
-        $patchResult = & $Patch $json
-    } catch {
-        throw "Failed to patch $Path`: $($_.Exception.Message)"
-    }
-
-    try {
-        $changes = @($patchResult.PSObject.Properties['changes'].Value)
-        $missingPaths = @($patchResult.PSObject.Properties['missing_paths'].Value)
-    } catch {
-        $resultType = '<null>'
-        if ($null -ne $patchResult) {
-            $resultType = $patchResult.GetType().FullName
+        $patchResult = & $Patch $json -CheckOnly:$Restore
+        if ($Required -and $patchResult.missing_paths.Count) {
+            throw "Missing required settings: $($patchResult.missing_paths -join ', ')"
         }
-        $propertyNames = @()
-        if ($null -ne $patchResult) {
-            $propertyNames = @($patchResult.PSObject.Properties | ForEach-Object { $_.Name })
+    } catch { throw "Cannot validate $source. $($_.Exception.Message)" }
+    if ($Restore) {
+        Assert-NoLinks $Path
+        $original = $null
+        if ([IO.File]::Exists($Path)) {
+            $original = [IO.File]::ReadAllBytes($Path)
+            if ([Linq.Enumerable]::SequenceEqual($original, $bytes)) { return $result }
+        } elseif ([IO.Directory]::Exists($Path)) { throw "Restore path is a directory: $Path" }
+        $Plan.Files.Add(@{ Path=$Path; Bytes=$bytes; Original=$original })
+    } else {
+        $result.changes = $patchResult.changes
+        $result.missing_paths = $patchResult.missing_paths
+        if (-not $result.changes.Count) { return $result }
+        Assert-NoLinks $backup
+        if ([IO.Directory]::Exists($backup)) { throw "Backup path is a directory: $backup" }
+        $newBackup = -not [IO.File]::Exists($backup)
+        if (-not $newBackup) {
+            $saved = & $Patch (Read-JsonFile $backup) -CheckOnly
+            if ($Required -and $saved.missing_paths.Count) { throw "Incomplete original backup: $backup" }
         }
-        throw "Failed to read patch result for $Path`: $($_.Exception.Message). Result type: $resultType. Properties: $($propertyNames -join ', ')"
+        Write-JsonFile $Path $json $Plan $bytes -Backup:$newBackup
     }
-    $changed = $changes.Count -gt 0
-
-    if ($changed -and -not $script:Options.DryRun) {
-        Backup-File -Path $Path
-        Write-JsonFile -Path $Path -Json $json
-    }
-
-    return [pscustomobject]@{
-        file          = $Path
-        exists        = $true
-        changed       = ($changed -and -not $script:Options.DryRun)
-        would_change  = $changed
-        changes       = $changes
-        missing_paths = $missingPaths
-    }
+    $result.would_change = $true
+    $result.changed = -not $script:Options.DryRun
+    if ($standalone) { Invoke-ChangePlan $Plan }
+    return $result
 }
 
-function New-ChangeObject {
-    param(
-        [string]$Path,
-        $Result
-    )
-
-    return [pscustomobject]@{
-        path      = $Path
-        old_value = $Result.old_value
-        new_value = $Result.new_value
-    }
-}
-
-function Add-JsonPatchResult {
-    param(
-        [System.Collections.Generic.List[object]]$Changes,
-        [System.Collections.Generic.List[string]]$MissingPaths,
-        [string]$Path,
-        $Result
-    )
-
-    if (-not $Result.found) {
-        [void]$MissingPaths.Add($Path)
-        return
-    }
-
-    if ($Result.changed) {
-        [void]$Changes.Add((New-ChangeObject -Path $Path -Result $Result))
-    }
-}
-
-function Add-CustomerPrivacyChanges {
-    param(
-        $Json,
-        [System.Collections.Generic.List[object]]$Changes
-    )
-
-    $found = 0
-    $targets = @(
-        [pscustomobject]@{ Path = @('customer', 'apk_associate'); Name = 'customer.apk_associate'; Value = 'false' },
-        [pscustomobject]@{ Path = @('customer', 'app_keptlive'); Name = 'customer.app_keptlive'; Value = 'false' },
-        [pscustomobject]@{ Path = @('customer', 'run_limitation'); Name = 'customer.run_limitation'; Value = 'false' },
-        [pscustomobject]@{ Path = @('setting', 'other_setting', 'apk_association'); Name = 'setting.other_setting.apk_association'; Value = '0' },
-        [pscustomobject]@{ Path = @('setting', 'other_setting', 'app_keptlive'); Name = 'setting.other_setting.app_keptlive'; Value = '0' },
-        [pscustomobject]@{ Path = @('setting', 'other_setting', 'run_limitation'); Name = 'setting.other_setting.run_limitation'; Value = '0' }
-    )
-
-    foreach ($target in $targets) {
-        $result = Set-JsonValueIfExists -Root $Json -Path $target.Path -Value $target.Value
-        if ($result.found) {
-            $found++
-            if ($result.changed) {
-                [void]$Changes.Add((New-ChangeObject -Path $target.Name -Result $result))
+function Get-PatchTargets {
+    param([string]$Kind)
+    # Store only immutable paths and desired values, never a parsed user file.
+    if (-not $script:Settings) {
+        $privacy = [ordered]@{
+            'customer.apk_associate' = 'false'
+            'customer.app_keptlive' = 'false'
+            'customer.run_limitation' = 'false'
+            'setting.other_setting.apk_association' = '0'
+            'setting.other_setting.app_keptlive' = '0'
+            'setting.other_setting.run_limitation' = '0'
+        }
+        $script:Settings = @{
+            Customer = [ordered]@{
+                'setting.other_setting.root_mode' = '1'
+                'setting.disk_share.mode.choose' = 'disk_share.mode.writable'
+            } + $privacy
+            Privacy = $privacy
+            Main = [ordered]@{
+                'nxmain.setting.apk_association' = '0'
+                'setting.apk_association' = '0'
+                'setting.other_setting.apk_association' = '0'
             }
+            Vm = [ordered]@{ 'system_vdi.sharable'='Writable'; 'vm.system_vdi.sharable'='Writable' }
+            Shell = [ordered]@{ 'player.uu_remote.should_show'='false' }
         }
     }
-
-    return $found
+    return $script:Settings[$Kind]
 }
 
-function Patch-CustomerConfig {
-    param($Json)
-
-    $changes = New-Object System.Collections.Generic.List[object]
-    $missing = New-Object System.Collections.Generic.List[string]
-
-    Add-JsonPatchResult -Changes $changes -MissingPaths $missing -Path 'setting.other_setting.root_mode' -Result (
-        Set-JsonValueIfExists -Root $Json -Path @('setting', 'other_setting', 'root_mode') -Value '1'
-    )
-
-    Add-JsonPatchResult -Changes $changes -MissingPaths $missing -Path 'setting.disk_share.mode.choose' -Result (
-        Set-JsonValueIfExists -Root $Json -Path @('setting', 'disk_share', 'mode', 'choose') -Value 'disk_share.mode.writable'
-    )
-
-    [void](Add-CustomerPrivacyChanges -Json $Json -Changes $changes)
-
-    return [pscustomobject]@{
-        changes       = @($changes.ToArray())
-        missing_paths = @($missing.ToArray())
-    }
-}
-
-function Patch-CustomerPrivacyConfig {
-    param($Json)
-
-    $changes = New-Object System.Collections.Generic.List[object]
-    $missing = New-Object System.Collections.Generic.List[string]
-    $found = Add-CustomerPrivacyChanges -Json $Json -Changes $changes
-    if ($found -eq 0) {
-        [void]$missing.Add('customer/settings privacy keys')
-    }
-
-    return [pscustomobject]@{
-        changes       = @($changes.ToArray())
-        missing_paths = @($missing.ToArray())
-    }
-}
-
-function Patch-NxMainConfig {
-    param($Json)
-
-    $changes = New-Object System.Collections.Generic.List[object]
-    $missing = New-Object System.Collections.Generic.List[string]
+function Invoke-SettingPatch {
+    param($Json, [string]$Kind, [switch]$CheckOnly)
+    $targets = Get-PatchTargets $Kind
+    $missing = [Collections.Generic.List[string]]::new()
     $found = 0
-    $targets = @(
-        [pscustomobject]@{ Path = @('nxmain', 'setting', 'apk_association'); Name = 'nxmain.setting.apk_association'; Value = '0' },
-        [pscustomobject]@{ Path = @('setting', 'apk_association'); Name = 'setting.apk_association'; Value = '0' },
-        [pscustomobject]@{ Path = @('setting', 'other_setting', 'apk_association'); Name = 'setting.other_setting.apk_association'; Value = '0' }
-    )
-
-    foreach ($target in $targets) {
-        $result = Set-JsonValueIfExists -Root $Json -Path $target.Path -Value $target.Value
-        if ($result.found) {
-            $found++
-            if ($result.changed) {
-                [void]$changes.Add((New-ChangeObject -Path $target.Name -Result $result))
+    $changes = @(foreach ($name in $targets.Keys) {
+        $parent = $Json
+        $property = $null
+        foreach ($key in $name.Split('.')) {
+            if ($parent -isnot [pscustomobject]) { $property = $null; break }
+            $property = $parent.PSObject.Properties[$key]
+            if (-not $property -or $property.Name -cne $key) { $property = $null; break }
+            $parent = $property.Value
+        }
+        if (-not $property) {
+            if ($Kind -eq 'Customer' -and $name -in @('setting.other_setting.root_mode','setting.disk_share.mode.choose')) {
+                $missing.Add($name)
             }
+            continue
         }
-    }
-
-    if ($found -eq 0) {
-        [void]$missing.Add('nxmain.setting.apk_association or setting.apk_association')
-    }
-
-    return [pscustomobject]@{
-        changes       = @($changes.ToArray())
-        missing_paths = @($missing.ToArray())
-    }
+        $found++
+        $old = $property.Value
+        $new = $targets[$name]
+        if ($old -is [bool] -and $new -in @('1','0','true','false')) { $new = $new -in @('1','true') }
+        elseif (($old -is [int] -or $old -is [long]) -and $new -in @('1','0','true','false')) { $new = [int]($new -in @('1','true')) }
+        elseif ($old -isnot [string]) { throw "Invalid value type for $name" }
+        if (-not $CheckOnly -and $old -cne $new) {
+            $property.Value = $new
+            [pscustomobject]@{ path=$name; old_value=$old; new_value=$new }
+        }
+    })
+    if ($Kind -eq 'Vm' -and -not $found) { $missing.Add('system_vdi.sharable or vm.system_vdi.sharable') }
+    return [pscustomobject]@{ changes=$changes; missing_paths=$missing.ToArray() }
 }
 
-function Patch-VmConfig {
-    param($Json)
-
-    $changes = New-Object System.Collections.Generic.List[object]
-    $missing = New-Object System.Collections.Generic.List[string]
-
-    $directResult = Set-JsonValueIfExists -Root $Json -Path @('system_vdi', 'sharable') -Value 'Writable'
-    if ($directResult.found) {
-        if ($directResult.changed) {
-            [void]$changes.Add((New-ChangeObject -Path 'system_vdi.sharable' -Result $directResult))
-        }
-    }
-
-    $nestedResult = Set-JsonValueIfExists -Root $Json -Path @('vm', 'system_vdi', 'sharable') -Value 'Writable'
-    if ($nestedResult.found) {
-        if ($nestedResult.changed) {
-            [void]$changes.Add((New-ChangeObject -Path 'vm.system_vdi.sharable' -Result $nestedResult))
-        }
-    }
-
-    if (-not $directResult.found -and -not $nestedResult.found) {
-        [void]$missing.Add('system_vdi.sharable or vm.system_vdi.sharable')
-    }
-
-    return [pscustomobject]@{
-        changes       = @($changes.ToArray())
-        missing_paths = @($missing.ToArray())
-    }
-}
-
-function Patch-ShellConfig {
-    param($Json)
-
-    $changes = New-Object System.Collections.Generic.List[object]
-    $missing = New-Object System.Collections.Generic.List[string]
-
-    $result = Set-JsonValueIfExists -Root $Json -Path @('player', 'uu_remote', 'should_show') -Value 'false'
-    if ($result.found -and $result.changed) {
-        [void]$changes.Add((New-ChangeObject -Path 'player.uu_remote.should_show' -Result $result))
-    }
-
-    return [pscustomobject]@{
-        changes       = @($changes.ToArray())
-        missing_paths = @($missing.ToArray())
-    }
-}
+function Patch-CustomerConfig { param($Json,[switch]$CheckOnly) Invoke-SettingPatch $Json Customer -CheckOnly:$CheckOnly }
+function Patch-CustomerPrivacyConfig { param($Json,[switch]$CheckOnly) Invoke-SettingPatch $Json Privacy -CheckOnly:$CheckOnly }
+function Patch-VmConfig { param($Json,[switch]$CheckOnly) Invoke-SettingPatch $Json Vm -CheckOnly:$CheckOnly }
+function Patch-ShellConfig { param($Json,[switch]$CheckOnly) Invoke-SettingPatch $Json Shell -CheckOnly:$CheckOnly }
+function Patch-NxMainConfig { param($Json,[switch]$CheckOnly) Invoke-SettingPatch $Json Main -CheckOnly:$CheckOnly }
 
 function Get-InstanceDirectories {
-    param([string]$VmsPath)
-
-    if (-not (Test-Path -LiteralPath $VmsPath -PathType Container)) {
-        return @()
+    param($Install,[string]$Instance)
+    $vms = $Install.vms_path
+    Assert-NoLinks $vms
+    $prefix = if ($Install.edition -eq 'global') { 'MuMuPlayerGlobal' } else { 'MuMuPlayer' }
+    $pattern = '^' + $prefix + '-12(?:\.0)?-(0|[1-9][0-9]*)$'
+    $seen = @{}
+    foreach ($dir in [IO.DirectoryInfo]::new($vms).GetDirectories() | Sort-Object Name) {
+        if ($dir.Name -notmatch $pattern) { continue }
+        $index = $Matches[1]
+        if ($Instance -and $Instance -cne $index) { continue }
+        if ($seen[$index]) { throw "Ambiguous MuMu index $index in $vms" }
+        $seen[$index] = $true
+        $configs = [IO.Path]::Combine($dir.FullName, 'configs')
+        Assert-NoLinks $configs $vms
+        if (-not [IO.Directory]::Exists($configs)) { throw "Start this instance once to create $configs" }
+        $extra = [IO.Path]::Combine($configs, 'extra_config.json')
+        if ([IO.File]::Exists($extra)) {
+            Assert-NoLinks $extra $configs
+            $metadata = Read-JsonFile $extra
+            if ($metadata.series -and [string]$metadata.series -notmatch '^12(?:\.0)?$') { throw "Conflicting Android version in $extra" }
+        }
+        $dir
     }
-
-    return @(Get-ChildItem -LiteralPath $VmsPath -Directory | Where-Object { $_.Name -notmatch '-base$' })
 }
 
 function Format-RelativePath {
@@ -1028,14 +980,16 @@ function Get-InstallLevelConfigFiles {
 function Test-VdiImageFile {
     param([string]$Path)
 
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    if (-not [IO.File]::Exists($Path) -or ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)) { return $false }
 
     $stream = $null
     try {
         $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        $buffer = New-Object byte[] 64
+        $buffer = New-Object byte[] 76
         $read = $stream.Read($buffer, 0, $buffer.Length)
-        if ($read -lt 40) { return $false }
+        if ($read -ne 76 -or [BitConverter]::ToUInt32($buffer,64) -ne 3201962111L -or
+            [BitConverter]::ToUInt16($buffer,70) -ne 1 -or [BitConverter]::ToUInt32($buffer,72) -lt 336 -or
+            $stream.Length -lt 72 + [BitConverter]::ToUInt32($buffer,72)) { return $false }
         $header = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
         return $header.StartsWith('<<< Oracle VM VirtualBox Disk Image >>>', [System.StringComparison]::Ordinal)
     } catch {
@@ -1052,13 +1006,17 @@ function Get-MuMuEngineBaseImages {
     $nxDeviceRoot = Join-ChildPath -Path $InstallRoot -Child 'nx_device'
     if (-not (Test-Path -LiteralPath $nxDeviceRoot -PathType Container)) { return @() }
 
-    foreach ($engine in (Get-ChildItem -LiteralPath $nxDeviceRoot -Directory -ErrorAction SilentlyContinue)) {
+    Assert-NoLinks $nxDeviceRoot
+    foreach ($engine in (Get-ChildItem -LiteralPath $nxDeviceRoot -Directory)) {
+        Assert-NoLinks $engine.FullName $nxDeviceRoot
         $engineVms = Join-ChildPath -Path $engine.FullName -Child 'vms'
         if (-not (Test-Path -LiteralPath $engineVms -PathType Container)) { continue }
 
-        foreach ($base in (Get-ChildItem -LiteralPath $engineVms -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '-base$' })) {
+        Assert-NoLinks $engineVms $nxDeviceRoot
+        foreach ($base in (Get-ChildItem -LiteralPath $engineVms -Directory | Where-Object { $_.Name -match '^MuMuPlayer(?:Global)?-[0-9]+(?:\.[0-9]+)?-base$' })) {
+            Assert-NoLinks $base.FullName $engineVms
             $systemVdi = Join-ChildPath -Path $base.FullName -Child 'system.vdi'
-            if (-not (Test-Path -LiteralPath $systemVdi -PathType Leaf)) { continue }
+
             [void]$result.Add([pscustomobject]@{
                 base_name  = $base.Name
                 engine     = $engine.Name
@@ -1072,85 +1030,58 @@ function Get-MuMuEngineBaseImages {
     return $result
 }
 
-function Repair-MuMuBaseImagePaths {
-    param($Install)
-
-    $results = New-Object System.Collections.Generic.List[object]
-    $installRoot = [System.IO.Path]::GetFullPath([string]$Install.install_root).TrimEnd('\')
-    $vmsRoot = [System.IO.Path]::GetFullPath([string]$Install.vms_path).TrimEnd('\')
-    $allowedEnginePrefix = Join-ChildPath -Path $installRoot -Child 'nx_device'
-    $allowedEnginePrefix = [System.IO.Path]::GetFullPath($allowedEnginePrefix).TrimEnd('\') + '\'
-
-    $groups = @(Get-MuMuEngineBaseImages -InstallRoot $installRoot | Group-Object { $_.base_name.ToLowerInvariant() })
-    foreach ($group in $groups) {
-        $matches = @($group.Group)
-        $baseName = [string]$matches[0].base_name
-        $expectedDir = Join-ChildPath -Path $vmsRoot -Child $baseName
-        $expectedVdi = Join-ChildPath -Path $expectedDir -Child 'system.vdi'
-        $existingItem = Get-Item -LiteralPath $expectedDir -Force -ErrorAction SilentlyContinue
-
-        if ($existingItem) {
-            if (-not (Test-VdiImageFile -Path $expectedVdi)) {
-                throw "MuMu base path is occupied but has no valid system.vdi: $expectedDir"
-            }
-            $existingTarget = $null
-            if ($existingItem.LinkType) {
-                if ($existingItem.LinkType -ne 'Junction' -or @($existingItem.Target).Count -ne 1) {
-                    throw "MuMu base path is an unsupported reparse point: $expectedDir"
-                }
-                $existingTarget = [System.IO.Path]::GetFullPath([string](@($existingItem.Target)[0])).TrimEnd('\')
-                if (-not ($existingTarget + '\').StartsWith($allowedEnginePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    throw "MuMu base junction points outside nx_device: $expectedDir -> $existingTarget"
-                }
-            }
-            [void]$results.Add([pscustomobject]@{
-                base_name    = $baseName
-                expected_dir = $expectedDir
-                actual_dir   = $existingTarget
-                status       = 'healthy'
-                changed      = $false
-                would_change = $false
-            })
-            continue
-        }
-
-        if ($matches.Count -ne 1) {
-            throw "Refusing to repair ambiguous MuMu base '$baseName': found $($matches.Count) engine-local candidates."
-        }
-
-        $candidate = $matches[0]
-        if (-not ([string]$candidate.actual_dir).StartsWith($allowedEnginePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Refusing MuMu base target outside nx_device: $($candidate.actual_dir)"
-        }
-        if (-not $candidate.valid_vdi) {
-            throw "Refusing MuMu base target with an invalid VDI header: $($candidate.system_vdi)"
-        }
-
-        if ($script:Options.DryRun) {
-            $status = 'would-create-junction'
-        } else {
-            New-Item -ItemType Junction -Path $expectedDir -Target $candidate.actual_dir -ErrorAction Stop | Out-Null
-            $created = Get-Item -LiteralPath $expectedDir -Force -ErrorAction Stop
-            $target = [System.IO.Path]::GetFullPath([string](@($created.Target)[0])).TrimEnd('\')
-            if ($created.LinkType -ne 'Junction' -or
-                $target -ne ([System.IO.Path]::GetFullPath([string]$candidate.actual_dir).TrimEnd('\')) -or
-                -not (Test-VdiImageFile -Path $expectedVdi)) {
-                throw "MuMu base junction verification failed: $expectedDir"
-            }
-            $status = 'created-junction'
-        }
-
-        [void]$results.Add([pscustomobject]@{
-            base_name    = $baseName
-            expected_dir = $expectedDir
-            actual_dir   = $candidate.actual_dir
-            status       = $status
-            changed      = (-not $script:Options.DryRun)
-            would_change = $true
-        })
+function Assert-BaseJunction {
+    param([string]$Path,[string]$Target)
+    $link = Get-Item -LiteralPath $Path -Force
+    if ($link.LinkType -ne 'Junction' -or @($link.Target).Count -ne 1 -or
+        [IO.Path]::GetFullPath([string](@($link.Target)[0])).TrimEnd('\') -ne $Target -or
+        -not (Test-VdiImageFile "$Path\system.vdi")) {
+        throw "Invalid or unexpected MuMu base junction: $Path. Expected $Target."
     }
+}
 
-    return $results
+function Repair-MuMuBaseImagePaths {
+    param($Install, $Plan)
+    $standalone = $null -eq $Plan
+    if ($standalone) { $Plan = New-ChangePlan }
+    $root = Assert-LocalPath $Install.install_root
+    $vms = Assert-LocalPath $Install.vms_path
+    if (-not $vms.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "VMS path outside installation: $vms" }
+    Assert-NoLinks $vms
+    $prefix = if ($Install.edition -eq 'chinese') { 'MuMuPlayer' } else { 'MuMuPlayerGlobal' }
+    $bases = @{}
+    foreach ($base in (Get-MuMuEngineBaseImages $root)) {
+        if ($base.base_name -notlike "$prefix-*") { continue }
+        if ($bases.ContainsKey($base.base_name)) { throw "Ambiguous MuMu base: $($base.base_name)" }
+        $bases[$base.base_name] = $base
+    }
+    foreach ($dir in [IO.Directory]::GetDirectories($vms,"$prefix-*-base")) {
+        $name = [IO.Path]::GetFileName($dir)
+        if (-not $bases.ContainsKey($name)) { $bases[$name] = $null }
+    }
+    foreach ($name in ($bases.Keys | Sort-Object)) {
+        $candidate = $bases[$name]
+        $path = [IO.Path]::Combine($vms,$name)
+        $entry = [pscustomobject]@{ base_name=$name; expected_dir=$path; actual_dir=$candidate.actual_dir; status='healthy'; changed=$false; would_change=$false }
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if ($item -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            if (-not (Test-VdiImageFile "$path\system.vdi")) { throw "Invalid system.vdi in $path" }
+            $entry.actual_dir = $null
+        } else {
+            if (-not $candidate.valid_vdi -or $name -ne "$prefix-$($candidate.engine)-base" -or
+                $candidate.actual_dir -ne "$root\nx_device\$($candidate.engine)\vms\$name") {
+                throw "No unique, valid engine VDI for $path"
+            }
+            if ($item) { Assert-BaseJunction $path $candidate.actual_dir }
+            else {
+                $entry.status = 'would-create-junction'
+                $entry.would_change = $true
+                $Plan.Junctions.Add($entry)
+            }
+        }
+        $entry
+    }
+    if ($standalone) { Invoke-ChangePlan $Plan }
 }
 
 function Get-UserConfigTargets {
@@ -1180,393 +1111,134 @@ function Get-UserConfigTargets {
     )
 }
 
-function Invoke-UserConfigPatches {
-    param($Install)
-
-    $fileResults = New-Object System.Collections.Generic.List[object]
-    $filesChanged = 0
-    $filesWouldChange = 0
-    $userDataRoot = Get-UserDataRoot
-
-    foreach ($target in (Get-UserConfigTargets -Install $Install)) {
-        $result = Invoke-JsonPatchFile -Path $target.Path -Patch $target.Patch
-        [void]$fileResults.Add($result)
-        if (-not $result.exists) { continue }
-
-        $relative = $target.Path
-        if (-not [string]::IsNullOrWhiteSpace($userDataRoot)) {
-            $relative = Format-RelativePath -BasePath $userDataRoot -Path $target.Path
-        }
-
-        if ($result.would_change) {
-            $filesWouldChange++
-            if (-not $script:Options.DryRun) { $filesChanged++ }
-            $verb = 'Updated'
-            if ($script:Options.DryRun) { $verb = 'Would update' }
-            $paths = ($result.changes | ForEach-Object { $_.path }) -join ', '
-            Write-Log "[User config] $verb ${relative}: $paths"
-        } elseif ($result.missing_paths.Count -eq 0) {
-            Write-Log "[User config] $relative already in desired state"
-        }
-    }
-
-    return [pscustomobject]@{
-        files_changed      = $filesChanged
-        files_would_change = $filesWouldChange
-        files              = $fileResults
-    }
-}
-
-function Restore-UserConfigBackups {
-    param($Install)
-
-    $restored = New-Object System.Collections.Generic.List[string]
-    $userDataRoot = Get-UserDataRoot
-
-    foreach ($target in (Get-UserConfigTargets -Install $Install)) {
-        $backup = "$($target.Path).bak"
-        if (-not (Test-Path -LiteralPath $backup -PathType Leaf)) { continue }
-
-        if (-not $script:Options.DryRun) {
-            Copy-Item -LiteralPath $backup -Destination $target.Path -Force
-        }
-
-        $relative = $target.Path
-        if (-not [string]::IsNullOrWhiteSpace($userDataRoot)) {
-            $relative = Format-RelativePath -BasePath $userDataRoot -Path $target.Path
-        }
-        [void]$restored.Add($relative)
-        $verb = 'Restored'
-        if ($script:Options.DryRun) { $verb = 'Would restore' }
-        Write-Log "[User config] $verb $relative"
-    }
-
-    return $restored
-}
-
-function Get-RegistryDefaultValue {
-    param([string]$Path)
-
-    if (-not (Test-Path -LiteralPath $Path)) {
-        return $null
-    }
-
-    return (Get-Item -LiteralPath $Path).GetValue('')
-}
-
 function Set-RegistryDefaultValue {
-    param(
-        [string]$Path,
-        [string]$Value
-    )
-
+    param([string]$Path, [string]$Value)
     Set-ItemProperty -LiteralPath $Path -Name '(default)' -Value $Value
 }
 
-function Test-MuMuAssociationValue {
-    param(
-        [string]$Value,
-        $Install
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Value)) {
-        return $false
-    }
-
-    $prefix = [regex]::Escape($script:Editions[$Install.edition].ClassPrefix)
-    return ($Value -match "^$prefix\.(apk|xapk|apks)$")
-}
-
-function Test-AssociationCommandUnderInstall {
-    param(
-        [string]$ClassesRoot,
-        [string]$ClassName,
-        $Install
-    )
-
-    if ([string]::IsNullOrWhiteSpace($ClassName)) {
-        return $false
-    }
-
-    $commandPath = Join-ChildPath -Path (Join-ChildPath -Path $ClassesRoot -Child $ClassName) -Child 'shell\open\command'
-    if (-not (Test-Path -LiteralPath $commandPath)) {
-        return $false
-    }
-
-    $command = [string](Get-RegistryDefaultValue -Path $commandPath)
-    $rootPrefix = [System.IO.Path]::GetFullPath($Install.install_root).TrimEnd('\') + '\'
-    return (Test-PathIsUnderRoot -Path ($command -replace '^"', '') -RootPrefixes @($rootPrefix))
-}
-
-function Invoke-ApkAssociationPatch {
-    param($Install)
-
-    $classesRoot = Get-ClassesRoot
-    $entries = New-Object System.Collections.Generic.List[object]
-    $changed = 0
-    $wouldChange = 0
-
-    foreach ($extension in @('.apk', '.xapk', '.apks')) {
-        $extensionKey = Join-ChildPath -Path $classesRoot -Child $extension
-        $exists = Test-Path -LiteralPath $extensionKey
-        $oldValue = $null
-        $newValue = $null
-        $entryChanged = $false
-        $entryWouldChange = $false
-
-        if ($exists) {
-            $key = Get-Item -LiteralPath $extensionKey
-            $oldValue = [string]$key.GetValue('')
-            $matchesMuMu = (Test-MuMuAssociationValue -Value $oldValue -Install $Install) -or
-                (Test-AssociationCommandUnderInstall -ClassesRoot $classesRoot -ClassName $oldValue -Install $Install)
-
-            if ($matchesMuMu) {
-                $entryWouldChange = $true
-                $wouldChange++
-                $newValue = ''
-
-                if (-not $script:Options.DryRun) {
-                    if ($null -eq $key.GetValue($script:AssociationBackupValueName, $null)) {
-                        Set-ItemProperty -LiteralPath $extensionKey -Name $script:AssociationBackupValueName -Value $oldValue
-                    }
-                    Set-RegistryDefaultValue -Path $extensionKey -Value ''
-                    $entryChanged = $true
-                    $changed++
-                }
-
-                $verb = 'Cleared'
-                if ($script:Options.DryRun) { $verb = 'Would clear' }
-                Write-Log "[Windows association] $verb $extension from $oldValue"
-            }
+function Get-AssociationPlan {
+    param($Install, $Plan, [switch]$Restore)
+    $classes = Get-ClassesRoot
+    $count = 0
+    $exists = Test-Path -LiteralPath $classes
+    $entries = foreach ($ext in '.apk','.xapk','.apks') {
+        $path = [IO.Path]::Combine($classes, $ext)
+        $current = $backup = $null
+        $key = if ($exists) { Get-Item -LiteralPath $path -ErrorAction SilentlyContinue }
+        if ($key) {
+            $current = $key.GetValue('', $null)
+            $backup = $key.GetValue($script:AssociationBackupValueName, $null)
         }
-
-        [void]$entries.Add([pscustomobject]@{
-            extension    = $extension
-            key          = $extensionKey
-            exists       = $exists
-            old_value    = $oldValue
-            new_value    = $newValue
-            changed      = $entryChanged
-            would_change = $entryWouldChange
-        })
-    }
-
-    return [pscustomobject]@{
-        classes_root = $classesRoot
-        changed      = $changed
-        would_change = $wouldChange
-        entries      = $entries
-    }
-}
-
-function Restore-ApkAssociation {
-    param($Install)
-
-    $classesRoot = Get-ClassesRoot
-    $entries = New-Object System.Collections.Generic.List[object]
-    $restored = 0
-
-    foreach ($extension in @('.apk', '.xapk', '.apks')) {
-        $extensionKey = Join-ChildPath -Path $classesRoot -Child $extension
-        $exists = Test-Path -LiteralPath $extensionKey
-        $backupValue = $null
-        $entryRestored = $false
-
-        if ($exists) {
-            $key = Get-Item -LiteralPath $extensionKey
-            $backupValue = [string]$key.GetValue($script:AssociationBackupValueName, $null)
-
-            if ((Test-MuMuAssociationValue -Value $backupValue -Install $Install) -or
-                (Test-AssociationCommandUnderInstall -ClassesRoot $classesRoot -ClassName $backupValue -Install $Install)) {
-                if (-not $script:Options.DryRun) {
-                    Set-RegistryDefaultValue -Path $extensionKey -Value $backupValue
-                    Remove-ItemProperty -LiteralPath $extensionKey -Name $script:AssociationBackupValueName -ErrorAction SilentlyContinue
-                    $entryRestored = $true
+        $value = if ($Restore) { $backup } else { $current }
+        $eligible = $false
+        if ($value -is [string] -and $value -match '\A[a-z0-9_.-]+\z' -and
+            -not $Plan.Seen.ContainsKey($path) -and
+            ((-not $Restore -and ($null -eq $backup -or $backup -ceq $current)) -or
+             ($Restore -and $null -ne $current -and $current -ceq ''))) {
+            $class = $script:Editions[$Install.edition].ClassPrefix + $ext
+            $commandKey = Get-Item -LiteralPath "$classes\$value\shell\open\command" -ErrorAction SilentlyContinue
+            if ($commandKey) {
+                $command = [string]$commandKey.GetValue('')
+                if ($command -match '^"?([^"]+?\.exe)(?:"|\s|$)') {
+                    $exe = [IO.Path]::GetFullPath($Matches[1])
+                    $eligible = Test-PathIsUnderRoot $exe @(($Install.install_root + '\'))
                 }
-                $restored++
-                $verb = 'Restored'
-                if ($script:Options.DryRun) { $verb = 'Would restore' }
-                Write-Log "[Windows association] $verb $extension to $backupValue"
-            }
+            } else { $eligible = $value -eq $class }
         }
-
-        [void]$entries.Add([pscustomobject]@{
-            extension      = $extension
-            key            = $extensionKey
-            exists         = $exists
-            backup_value   = $backupValue
-            restored       = $entryRestored
-            would_restore  = (-not [string]::IsNullOrWhiteSpace($backupValue))
-        })
+        $entry = [pscustomobject]@{
+            extension=$ext; key=$path; exists=($null -ne $key); old_value=$current; backup_value=$backup
+            new_value=if ($Restore) { $backup } elseif ($eligible) { '' } else { $null }
+            restore=$Restore.IsPresent; would_change=($eligible -and -not $Restore)
+            changed=($eligible -and -not $Restore -and -not $script:Options.DryRun)
+            would_restore=($eligible -and $Restore); restored=($eligible -and $Restore -and -not $script:Options.DryRun)
+        }
+        if ($eligible) {
+            $Plan.Seen[$path] = $true
+            $Plan.Registry.Add($entry)
+            $count++
+        }
+        $entry
     }
-
-    return [pscustomobject]@{
-        classes_root = $classesRoot
-        restored     = $restored
-        entries      = $entries
-    }
+    $actual = if ($script:Options.DryRun) { 0 } else { $count }
+    return [pscustomobject]@{ classes_root=$classes; entries=$entries; changed=$actual; would_change=$count; restored=$actual; would_restore=$count }
 }
 
 function Invoke-SetupInstall {
-    param($Install)
-
-    Write-Log "Found $($Install.edition_name) MuMu: $($Install.install_root)"
-    if ($Install.display_version) {
-        Write-Log "Version from registry: $($Install.display_version)"
-    }
-
-    $basePathResults = @(Repair-MuMuBaseImagePaths -Install $Install)
-    foreach ($basePathResult in $basePathResults) {
-        if ($basePathResult.status -eq 'created-junction') {
-            Write-Log "[MuMu base] Repaired $($basePathResult.expected_dir) -> $($basePathResult.actual_dir)"
-        } elseif ($basePathResult.status -eq 'would-create-junction') {
-            Write-Log "[MuMu base] Would repair $($basePathResult.expected_dir) -> $($basePathResult.actual_dir)"
-        }
-    }
-
-    $instanceResults = New-Object System.Collections.Generic.List[object]
-    $instancesProcessed = 0
-    $filesChanged = 0
-    $filesWouldChange = 0
-    $registryChanged = 0
-    $registryWouldChange = 0
-
-    foreach ($instance in (Get-InstanceDirectories -VmsPath $Install.vms_path)) {
-        $configsPath = Join-ChildPath -Path $instance.FullName -Child 'configs'
-        if (-not (Test-Path -LiteralPath $configsPath -PathType Container)) {
-            Write-Log "[$($instance.Name)] configs directory not found; skipped"
-            continue
-        }
-
-        $fileResults = New-Object System.Collections.Generic.List[object]
-        $targets = @(
-            [pscustomobject]@{ Name = 'customer_config.json'; Patch = ${function:Patch-CustomerConfig} },
-            [pscustomobject]@{ Name = 'vm_config.json'; Patch = ${function:Patch-VmConfig} },
-            [pscustomobject]@{ Name = 'shell_config.json'; Patch = ${function:Patch-ShellConfig} }
-        )
-
-        $instanceHadConfig = $false
-        foreach ($target in $targets) {
-            $filePath = Join-ChildPath -Path $configsPath -Child $target.Name
-            $result = Invoke-JsonPatchFile -Path $filePath -Patch $target.Patch
-            [void]$fileResults.Add($result)
-
-            if ($result.exists) {
-                $instanceHadConfig = $true
-                if ($result.would_change) {
-                    $filesWouldChange++
-                    if (-not $script:Options.DryRun) { $filesChanged++ }
-                    $verb = 'Updated'
-                    if ($script:Options.DryRun) { $verb = 'Would update' }
-                    $paths = ($result.changes | ForEach-Object { $_.path }) -join ', '
-                    Write-Log "[$($instance.Name)] $verb $($target.Name): $paths"
-                } elseif ($result.missing_paths.Count -gt 0) {
-                    Write-Log "[$($instance.Name)] $($target.Name) has no applicable target path"
-                } else {
-                    Write-Log "[$($instance.Name)] $($target.Name) already in desired state"
-                }
-
-                if ($result.missing_paths.Count -gt 0) {
-                    Write-Log "[$($instance.Name)] $($target.Name) missing expected path(s): $($result.missing_paths -join ', ')"
-                }
-            }
-        }
-
-        if ($instanceHadConfig) {
-            $instancesProcessed++
-        }
-
-        [void]$instanceResults.Add([pscustomobject]@{
-            instance = $instance.Name
-            files    = $fileResults
-        })
-    }
-
-    $userConfigResults = Invoke-UserConfigPatches -Install $Install
-    $filesChanged += $userConfigResults.files_changed
-    $filesWouldChange += $userConfigResults.files_would_change
-
-    $associationResults = Invoke-ApkAssociationPatch -Install $Install
-    $registryChanged += $associationResults.changed
-    $registryWouldChange += $associationResults.would_change
-
-    $installLevelConfigs = @(Get-InstallLevelConfigFiles -InstallRoot $Install.install_root)
-
-    return [pscustomobject]@{
-        edition                    = $Install.edition
-        install_root               = $Install.install_root
-        instances_processed        = $instancesProcessed
-        files_changed              = $filesChanged
-        files_would_change         = $filesWouldChange
-        registry_changed           = $registryChanged
-        registry_would_change      = $registryWouldChange
-        dry_run                    = $script:Options.DryRun
-        install_level_config_files = $installLevelConfigs
-        user_configs               = $userConfigResults.files
-        apk_associations           = $associationResults
-        engine_base_paths          = $basePathResults
-        instances                  = $instanceResults
-    }
+    param($Install, $Plan)
+    return Invoke-InstallPlan $Install $Plan
 }
 
 function Invoke-RestoreInstall {
-    param($Install)
+    param($Install, $Plan)
+    return Invoke-InstallPlan $Install $Plan -Restore
+}
 
-    Write-Log "Found $($Install.edition_name) MuMu: $($Install.install_root)"
-
-    $instancesRestored = 0
-    $filesRestored = 0
-    $registryRestored = 0
-    $instanceResults = New-Object System.Collections.Generic.List[object]
-
-    foreach ($instance in (Get-InstanceDirectories -VmsPath $Install.vms_path)) {
-        $configsPath = Join-ChildPath -Path $instance.FullName -Child 'configs'
-        if (-not (Test-Path -LiteralPath $configsPath -PathType Container)) {
-            continue
-        }
-
-        $restoredFiles = New-Object System.Collections.Generic.List[string]
-        foreach ($name in @('customer_config.json', 'vm_config.json', 'shell_config.json')) {
-            $target = Join-ChildPath -Path $configsPath -Child $name
-            $backupPath = "$target.bak"
-            if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) { continue }
-            if (-not $script:Options.DryRun) {
-                Copy-Item -LiteralPath $backupPath -Destination $target -Force
-            }
-            [void]$restoredFiles.Add((Split-Path -Leaf $target))
-            $filesRestored++
-            $verb = 'Restored'
-            if ($script:Options.DryRun) { $verb = 'Would restore' }
-            Write-Log "[$($instance.Name)] $verb $(Split-Path -Leaf $target)"
-        }
-
-        if ($restoredFiles.Count -gt 0) {
-            $instancesRestored++
-        }
-
-        [void]$instanceResults.Add([pscustomobject]@{
-            instance = $instance.Name
-            restored_files = $restoredFiles
-        })
+function Invoke-InstallPlan {
+    param($Install, $Plan, [switch]$Restore, [string]$Instance)
+    $standalone = $null -eq $Plan
+    if ($standalone) { $Plan = New-ChangePlan }
+    $dirs = @(Get-InstanceDirectories $Install $Instance)
+    if (-not $dirs.Count) { throw "No Android 12 instances found in $($Install.vms_path). Create one and start it once." }
+    $start = $Plan.Files.Count
+    $backupCount = 0
+    $instancesChanged = 0
+    $patches = [ordered]@{
+        'customer_config.json' = ${function:Patch-CustomerConfig}
+        'vm_config.json' = ${function:Patch-VmConfig}
+        'shell_config.json' = ${function:Patch-ShellConfig}
     }
-
-    $userRestoredFiles = @(Restore-UserConfigBackups -Install $Install)
-    $filesRestored += $userRestoredFiles.Count
-
-    $associationResult = Restore-ApkAssociation -Install $Install
-    $registryRestored += $associationResult.restored
-
-    return [pscustomobject]@{
-        edition            = $Install.edition
-        install_root       = $Install.install_root
-        instances_restored = $instancesRestored
-        files_restored     = $filesRestored
-        registry_restored  = $registryRestored
-        dry_run            = $script:Options.DryRun
-        user_restored_files = $userRestoredFiles
-        apk_associations   = $associationResult
-        instances          = $instanceResults
+    $instances = @(foreach ($dir in $dirs) {
+        $files = foreach ($name in $patches.Keys) {
+            $path = [IO.Path]::Combine($dir.FullName, 'configs', $name)
+            $required = $name -ne 'shell_config.json'
+            $result = Invoke-JsonPatchFile $path $patches[$name] $Plan -Required:$required -Restore:$Restore
+            if ($result.exists) { $backupCount++ }
+            $result
+        }
+        if ($Restore) {
+            $restored = @(foreach ($file in $files) { if ($file.would_change) { [IO.Path]::GetFileName($file.file) } })
+            if ($restored.Count) { $instancesChanged++ }
+            [pscustomobject]@{ instance=$dir.Name; restored_files=$restored }
+        } else {
+            [pscustomobject]@{ instance=$dir.Name; files=$files }
+        }
+    })
+    # A scoped operation must not touch shared bases, AppData or HKCU.
+    $userTargets = if (-not $Instance) { Get-UserConfigTargets $Install }
+    $userFiles = @(foreach ($target in $userTargets) {
+        $user = Invoke-JsonPatchFile $target.Path $target.Patch $Plan -Restore:$Restore
+        if ($user.exists) { $backupCount++ }
+        if (-not $Restore) { $user }
+        elseif ($user.would_change) { Format-RelativePath (Get-UserDataRoot) $user.file }
+    })
+    $association = if (-not $Instance) { Get-AssociationPlan $Install $Plan -Restore:$Restore }
+    else { [pscustomobject]@{ changed=0; restored=0; would_change=0; would_restore=0; entries=@() } }
+    $count = $Plan.Files.Count - $start
+    $actual = if ($script:Options.DryRun) { 0 } else { $count }
+    $summary = [ordered]@{
+        edition=$Install.edition; install_root=$Install.install_root; dry_run=$script:Options.DryRun
+        instances=$instances; apk_associations=$association
     }
+    if ($Restore) {
+        $summary.instances_restored = if ($script:Options.DryRun) { 0 } else { $instancesChanged }
+        $summary.files_restored = $actual
+        $summary.files_would_restore = $count
+        $summary.registry_restored = $association.restored
+        $summary.registry_would_restore = $association.would_restore
+        $summary.backups_found = $backupCount
+        $summary.user_restored_files = $userFiles
+    } else {
+        $summary.instances_processed = $dirs.Count
+        $summary.files_changed = $actual
+        $summary.files_would_change = $count
+        $summary.registry_changed = $association.changed
+        $summary.registry_would_change = $association.would_change
+        $summary.install_level_config_files = @(Get-InstallLevelConfigFiles $Install.install_root)
+        $summary.user_configs = $userFiles
+        $summary.engine_base_paths = @(if (-not $Instance) { Repair-MuMuBaseImagePaths $Install $Plan })
+    }
+    if ($standalone) { Invoke-ChangePlan $Plan }
+    return [pscustomobject]$summary
 }
 
 function Get-DownloadFileName {
@@ -1605,9 +1277,9 @@ function Get-Md5FromGoogleHashHeader {
         return $null
     }
 
-    if ($Header -match 'md5=([^,\s]+)') {
-        return $Matches[1]
-    }
+    $digests = [regex]::Matches($Header,'(?i)(?:^|,)\s*md5=([^,\s]+)')
+    if ($digests.Count -gt 1) { throw 'Ambiguous CDN MD5 checksums.' }
+    if ($digests.Count -eq 1) { return $digests[0].Groups[1].Value }
 
     return $null
 }
@@ -1652,7 +1324,7 @@ function Assert-MuMuDownloadUrl {
 
     $uri = $null
     if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or
-        $uri.Scheme -ne 'https' -or $uri.Port -ne 443 -or $uri.UserInfo -or
+        $uri.Scheme -ne 'https' -or $uri.Port -ne 443 -or $uri.UserInfo -or $uri.Fragment -or $Url -match '[\x00-\x20\\]' -or
         @('api.mumuplayer.com', 'a11.gdl.netease.com') -notcontains $uri.DnsSafeHost) {
         throw "Untrusted MuMu download URL: $Url"
     }
@@ -1669,9 +1341,10 @@ function Resolve-MuMuDownload {
     $metadataUrl = 'https://api.mumuplayer.com/api/website/download_version_info?usage=1'
     $downloadUrl = 'https://api.mumuplayer.com/api/dl/win?channel=gw-win-download'
 
-    $metadata = Invoke-RestMethod -Uri $metadataUrl -Headers $headers -UseBasicParsing -TimeoutSec 30
-    $win = @($metadata.data | Where-Object { $_.platform -eq 'win' })
-    if ($win.Count -ne 1 -or [string]$win[0].version -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$' -or
+    Assert-MuMuDownloadUrl $metadataUrl
+    $metadata = Invoke-RestMethod -Uri $metadataUrl -Headers $headers -UseBasicParsing -TimeoutSec 30 -MaximumRedirection 0 -ErrorAction Stop
+    $win = @($metadata.data | Where-Object { $_.platform -is [string] -and $_.platform -ceq 'win' })
+    if ($win.Count -ne 1 -or $win[0].version -isnot [string] -or $win[0].update_time -is [array] -or [string]$win[0].version -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$' -or
         [string]$win[0].update_time -notmatch '^\d+$') {
         throw 'Global version metadata did not include one valid Windows release.'
     }
@@ -1696,7 +1369,7 @@ function Resolve-MuMuDownload {
                 x_goog_hash         = $response.Headers['x-goog-hash']
             })
 
-            if ($statusCode -ge 300 -and $statusCode -lt 400 -and $location) {
+            if ($statusCode -in @(301,302,303,307,308) -and $location) {
                 $current = Resolve-RedirectUrl -CurrentUrl $current -Location $location
                 continue
             }
@@ -1722,19 +1395,16 @@ function Resolve-MuMuDownload {
     }
     $finalUrl = $final.url
     Assert-MuMuDownloadUrl -Url $finalUrl -Final
-    if ($final.content_length -le 0) { throw 'MuMu installer response did not include a positive Content-Length.' }
-
-    $exeInChain = @($chain | Where-Object { $_.url -match '\.exe(\?|$)' -or $_.location -match '\.exe(\?|$)' })
-    if ($exeInChain.Count -eq 0 -and $finalUrl -notmatch '\.exe(\?|$)') {
-        throw 'Global download redirect chain did not include an .exe URL.'
-    }
+    if ($final.content_length -le 0 -or $final.content_length -gt 128MB) { throw 'MuMu installer response did not include a positive Content-Length.' }
 
     $fileName = Get-DownloadFileName -Url $finalUrl -ContentDisposition $final.content_disposition
     $md5Base64 = Get-Md5FromGoogleHashHeader -Header $final.x_goog_hash
     $md5Hex = Convert-Base64ToHex -Base64 $md5Base64
+    if ($md5Base64 -and -not $md5Hex) { throw 'Malformed CDN MD5.' }
     $etag = $final.etag
     if ($etag) {
         $etag = $etag.Trim('"')
+        if ($md5Hex -and $etag -ne $md5Hex) { throw 'Conflicting CDN checksums.' }
         if (-not $md5Hex -and $etag -match '^[a-fA-F0-9]{32}$') {
             $md5Hex = $etag.ToLowerInvariant()
         }
@@ -1758,97 +1428,172 @@ function Resolve-MuMuDownload {
     }
 }
 
-function Save-MuMuInstaller {
-    param(
-        $Info,
-        [string]$OutputPath,
-        [string]$MetadataPath
-    )
-
-    if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-        $OutputPath = Join-ChildPath -Path (Get-Location).Path -Child 'MuMuInstaller_Global.exe'
+function Read-InstallerMetadata {
+    param([string]$Path)
+    Assert-NoLinks $Path
+    $metadata = @{}
+    $fields = @('ArtifactType','MetadataVersion','MetadataUpdateTimeUtc','CdnFile','ContentLength','MD5','SHA256','ETag','LastModified','DownloadApi')
+    $lines = [IO.File]::ReadAllLines($Path,[Text.UTF8Encoding]::new($false,$true))
+    $first = $true
+    foreach ($line in $lines) {
+        if ($first -and $line -ceq 'Global MuMu installer resolved via official API.') { $first = $false; continue }
+        $first = $false
+        if ($line -cnotmatch '\A([A-Za-z][A-Za-z0-9]*)=([^\x00-\x1f]*)\z' -or $fields -cnotcontains $Matches[1]) {
+            throw "Invalid installer metadata line in $Path"
+        }
+        if ($metadata.ContainsKey($Matches[1])) { throw "Duplicate installer metadata field: $($Matches[1])" }
+        $metadata[$Matches[1]] = $Matches[2]
     }
-
-    $resolvedOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
-    $outputDirectory = [System.IO.Path]::GetDirectoryName($resolvedOutput)
-    if (-not [string]::IsNullOrWhiteSpace($outputDirectory) -and -not (Test-Path -LiteralPath $outputDirectory)) {
-        New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
+    $timestamp = [datetime]::MinValue
+    if ($metadata.Count -ne $fields.Count -or $metadata.ArtifactType -cne 'WindowsBootstrap' -or
+        $metadata.MetadataVersion -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z' -or
+        $metadata.ContentLength -notmatch '\A[1-9][0-9]{0,8}\z' -or [long]$metadata.ContentLength -gt 128MB -or
+        $metadata.MD5 -notmatch '\A[a-f0-9]{32}\z' -or $metadata.SHA256 -notmatch '\A[a-f0-9]{64}\z' -or
+        $metadata.CdnFile -notmatch '\A[A-Za-z0-9_-][A-Za-z0-9._-]*\.exe\z' -or
+        $metadata.DownloadApi -cne 'https://api.mumuplayer.com/api/dl/win?channel=gw-win-download' -or
+        ($metadata.ETag -and $metadata.ETag -ne $metadata.MD5) -or
+        -not [datetime]::TryParseExact($metadata.MetadataUpdateTimeUtc,'u',[Globalization.CultureInfo]::InvariantCulture,'None',[ref]$timestamp) -or
+        ($metadata.LastModified -and -not [datetime]::TryParseExact($metadata.LastModified,'r',[Globalization.CultureInfo]::InvariantCulture,'None',[ref]$timestamp))) {
+        throw "Missing or invalid installer metadata: $Path"
     }
+    return $metadata
+}
 
-    $headers = @{
-        Referer = 'https://www.mumuplayer.com/download/'
-    }
-
-    if ([string]::IsNullOrWhiteSpace($MetadataPath)) {
-        $MetadataPath = Join-ChildPath -Path (Get-Location).Path -Child 'installer-url.txt'
-    }
-
-    $resolvedMetadata = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($MetadataPath)
-    if ([string]::Equals($resolvedOutput, $resolvedMetadata, [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Installer and metadata output paths must be different.'
-    }
-    $metadataDirectory = [System.IO.Path]::GetDirectoryName($resolvedMetadata)
-    if (-not [string]::IsNullOrWhiteSpace($metadataDirectory) -and -not (Test-Path -LiteralPath $metadataDirectory)) {
-        New-Item -ItemType Directory -Path $metadataDirectory -Force | Out-Null
-    }
-
-    $temporaryOutput = $resolvedOutput + '.' + [Guid]::NewGuid().ToString('N') + '.download'
-    $temporaryMetadata = $resolvedMetadata + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+function Assert-OfficialMuMuInstaller {
+    param([string]$Path, [hashtable]$Metadata)
+    Assert-NoLinks $Path
+    $stream = [IO.File]::OpenRead($Path)
     try {
-        Write-Log 'Downloading Global MuMu installer:'
-        Write-Log $Info.final_url
-        Invoke-WebRequest -UseBasicParsing -Uri $Info.final_url -Headers $headers -OutFile $temporaryOutput -TimeoutSec 120 -MaximumRedirection 0
-
-        $file = Get-Item -LiteralPath $temporaryOutput
-        $downloadedLength = $file.Length
-        if ($Info.content_length -gt 0 -and $downloadedLength -ne [int64]$Info.content_length) {
-            throw "Downloaded installer size mismatch. Expected $($Info.content_length), got $downloadedLength."
+        if ($stream.Length -ne [long]$Metadata.ContentLength) { throw 'Installer size does not match its metadata.' }
+        $reader = [IO.BinaryReader]::new($stream)
+        if ($stream.Length -lt 92 -or $reader.ReadUInt16() -ne 0x5A4D) { throw 'Installer is not a Windows executable.' }
+        $stream.Position = 60
+        $offset = $reader.ReadInt32()
+        if ($offset -lt 64 -or $offset -gt $stream.Length - 26) { throw 'Invalid Windows executable header offset.' }
+        $stream.Position = $offset
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -notin @(0x14c,0x8664,0xaa64)) { throw 'Invalid Windows executable PE header.' }
+        $stream.Position = $offset + 22
+        $flags = $reader.ReadUInt16()
+        if (($flags -band 0x2002) -ne 2 -or $reader.ReadUInt16() -notin @(0x10b,0x20b)) { throw 'Expected an executable PE image.' }
+        $stream.Position = 0
+        $md5 = (Get-FileHash -InputStream $stream -Algorithm MD5).Hash.ToLowerInvariant()
+        $stream.Position = 0
+        $sha256 = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($md5 -ne $Metadata.MD5 -or ($Metadata.SHA256 -and $sha256 -ne $Metadata.SHA256)) {
+            throw 'Installer checksums do not match its metadata.'
         }
-        $fileHash = (Get-FileHash -LiteralPath $temporaryOutput -Algorithm MD5).Hash.ToLowerInvariant()
-        if ($Info.final_md5_hex -and $fileHash -ne $Info.final_md5_hex.ToLowerInvariant()) {
-            throw "Downloaded installer MD5 mismatch. Expected $($Info.final_md5_hex), got $fileHash."
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path
+        if ([string]$signature.Status -ne 'Valid' -or
+            [string]$signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Netease Interactive Entertainment Pte\. Ltd\.(?:,|$)') {
+            throw 'Installer must have a valid Authenticode signature from Netease Interactive Entertainment Pte. Ltd.'
         }
-        $sha256 = (Get-FileHash -LiteralPath $temporaryOutput -Algorithm SHA256).Hash.ToLowerInvariant()
+        return $sha256
+    } finally { $stream.Dispose() }
+}
 
-        $metadataLines = @(
+function Publish-InstallerFiles {
+    param([string]$SourceBinary, [string]$SourceMetadata, [string]$OutputPath, [string]$MetadataPath, [string]$Sha256)
+    $plan = New-ChangePlan
+    $flags = @{}
+    foreach ($pair in @(@($SourceBinary,$OutputPath), @($SourceMetadata,$MetadataPath))) {
+        $source, $target = $pair
+        Assert-NoLinks $source
+        Assert-NoLinks $target
+        $original = $null
+        if ([IO.File]::Exists($target)) { $original = [IO.File]::ReadAllBytes($target) }
+        $bytes = [IO.File]::ReadAllBytes($source)
+        if ($source -eq $SourceBinary) {
+            $digest = [Security.Cryptography.SHA256]::Create()
+            try { $hash = [BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-', '') }
+            finally { $digest.Dispose() }
+            if ($hash -ne $Sha256) { throw 'Staged executable changed after verification.' }
+        }
+        $changed = ($null -eq $original -or -not [Linq.Enumerable]::SequenceEqual($bytes,$original))
+        $flags[$target] = $changed
+        if ($changed) { $plan.Files.Add(@{ Path=$target; Original=$original; Bytes=$bytes; Source=$source }) }
+    }
+    Invoke-ChangePlan $plan
+    return [pscustomobject]@{ changed=($plan.Files.Count -gt 0); binary_changed=$flags[$OutputPath]; metadata_changed=$flags[$MetadataPath] }
+}
+
+function Receive-Installer {
+    param($Info,[string]$Path)
+    $request = [Net.HttpWebRequest]::Create($Info.final_url)
+    $request.AllowAutoRedirect = $false
+    $request.UserAgent = 'mumu-magisk-1click-ci'
+    $request.Referer = 'https://www.mumuplayer.com/download/'
+    $request.Timeout = $request.ReadWriteTimeout = 30000
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $response = $request.GetResponse()
+    try {
+        if ([int]$response.StatusCode -ne 200 -or $response.ContentLength -ne [long]$Info.content_length) {
+            throw 'Unexpected download response or changed Content-Length.'
+        }
+        $inputStream = $response.GetResponseStream()
+        $output = [IO.File]::Open($Path,'CreateNew','Write','None')
+        try {
+            $buffer = [byte[]]::new(65536)
+            while ($output.Length -lt $response.ContentLength) {
+                $remaining = 120000 - $watch.ElapsedMilliseconds
+                if ($remaining -le 0) { throw 'Installer download exceeded 120 seconds.' }
+                if ($inputStream.CanTimeout) { $inputStream.ReadTimeout = [Math]::Min(30000L, $remaining) }
+                $read = $inputStream.Read($buffer,0,$buffer.Length)
+                if (-not $read) { throw 'Installer download was interrupted.' }
+                $output.Write($buffer,0,$read)
+            }
+            $output.Flush($true)
+        } finally { $output.Dispose() }
+    } finally { $response.Close() }
+}
+
+function Save-MuMuInstaller {
+    param($Info,[string]$OutputPath,[string]$MetadataPath)
+    Assert-MuMuDownloadUrl $Info.final_url -Final
+    if ([string]$Info.content_length -notmatch '\A[1-9][0-9]{0,8}\z' -or [long]$Info.content_length -gt 128MB -or
+        [string]$Info.final_md5_hex -notmatch '\A[0-9a-f]{32}\z') { throw 'Missing installer size or checksum.' }
+    if (-not $OutputPath) { $OutputPath = 'MuMuInstaller_Global.exe' }
+    if (-not $MetadataPath) { $MetadataPath = 'installer-url.txt' }
+    $binary = Assert-LocalPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath))
+    $metadata = Assert-LocalPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($MetadataPath))
+    if ($binary -eq $metadata) { throw 'Installer and metadata output paths must be different.' }
+    foreach ($path in $binary,$metadata) {
+        Assert-NoLinks $path
+        if ([IO.Directory]::Exists($path)) { throw "Output is a directory: $path" }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    }
+    $id = [Guid]::NewGuid().ToString('N')
+    $temporaryOutput = "$binary.$id.download.exe"
+    $temporaryMetadata = "$metadata.$id.tmp"
+    try {
+        Write-Log "Downloading $($Info.final_url)"
+        Receive-Installer $Info $temporaryOutput
+        $sha256 = Assert-OfficialMuMuInstaller $temporaryOutput @{ ContentLength=$Info.content_length; MD5=$Info.final_md5_hex }
+        $lines = @(
             'Global MuMu installer resolved via official API.',
             'ArtifactType=WindowsBootstrap',
             "MetadataVersion=$($Info.metadata_version)",
             "MetadataUpdateTimeUtc=$($Info.metadata_update_time_utc)",
-            "CdnFile=$([System.IO.Path]::GetFileName(([Uri]$Info.final_url).AbsolutePath))",
+            "CdnFile=$([IO.Path]::GetFileName(([Uri]$Info.final_url).AbsolutePath))",
             "ContentLength=$($Info.content_length)",
-            "MD5=$fileHash",
+            "MD5=$($Info.final_md5_hex)",
             "SHA256=$sha256",
             "ETag=$($Info.final_etag)",
             "LastModified=$($Info.final_last_modified)",
             "DownloadApi=$($Info.download_api)"
         )
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($temporaryMetadata, (($metadataLines -join "`n") + "`n"), $utf8NoBom)
-
-        # A failed transfer or verification must leave the previous installer intact.
-        foreach ($pair in @(@($temporaryOutput, $resolvedOutput), @($temporaryMetadata, $resolvedMetadata))) {
-            if ([System.IO.File]::Exists($pair[1])) {
-                [System.IO.File]::Replace($pair[0], $pair[1], [System.Management.Automation.Language.NullString]::Value)
-            } else {
-                [System.IO.File]::Move($pair[0], $pair[1])
-            }
+        if ($lines -match '[\r\n]') { throw 'Unexpected line break in installer metadata.' }
+        Write-NewFile $temporaryMetadata ([Text.Encoding]::UTF8.GetBytes(($lines -join "`n") + "`n"))
+        $checked = Read-InstallerMetadata $temporaryMetadata
+        $published = Publish-InstallerFiles $temporaryOutput $temporaryMetadata $binary $metadata $sha256
+        return [pscustomobject]@{
+            output_path=$binary; metadata_path=$metadata; filename=$Info.filename; content_length=$Info.content_length
+            md5=$checked.MD5; sha256=$sha256; metadata_version=$checked.MetadataVersion; final_url=$Info.final_url
+            changed=$published.changed; binary_changed=$published.binary_changed; metadata_changed=$published.metadata_changed
         }
     } finally {
-        foreach ($temporaryPath in @($temporaryOutput, $temporaryMetadata)) {
-            if ([System.IO.File]::Exists($temporaryPath)) { [System.IO.File]::Delete($temporaryPath) }
+        foreach ($path in $temporaryOutput,$temporaryMetadata) {
+            if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
         }
-    }
-
-    return [pscustomobject]@{
-        output_path       = $resolvedOutput
-        metadata_path     = $resolvedMetadata
-        filename          = $Info.filename
-        content_length    = $downloadedLength
-        md5               = $fileHash
-        sha256            = $sha256
-        metadata_version  = $Info.metadata_version
-        final_url         = $Info.final_url
     }
 }
 
@@ -1882,6 +1627,7 @@ Options:
 }
 
 function Invoke-Main {
+    if ($args -contains '--json' -or $args -contains '-json') { $script:Options.Json = $true }
     Read-Arguments @args
 
     switch ($script:Options.Action) {
@@ -1905,6 +1651,7 @@ function Invoke-Main {
             return 0
         }
         'Downloadinstaller' {
+            if ($script:Options.DryRun) { throw 'Use ResolveDownload to inspect the release without writing files.' }
             $info = Resolve-MuMuDownload
             $result = Save-MuMuInstaller -Info $info -OutputPath $script:Options.OutputPath -MetadataPath $script:Options.MetadataPath
             if ($script:Options.Json) {
@@ -1961,21 +1708,19 @@ function Invoke-Main {
                 throw "No MuMu install found for edition '$($script:Options.Edition)'."
             }
 
-            if (-not $script:Options.NoKill -and -not $script:Options.DryRun) {
-                Write-Log 'Stopping MuMu processes and services before base-path repair...'
-                Stop-MuMuProcesses -Installs $installs
-            }
+            $plan = New-ChangePlan
 
             $results = @($installs | ForEach-Object {
                 [pscustomobject]@{
                     edition           = $_.edition
                     install_root      = $_.install_root
                     vms_path          = $_.vms_path
-                    engine_base_paths = @(Repair-MuMuBaseImagePaths -Install $_)
+                    engine_base_paths = @(Repair-MuMuBaseImagePaths -Install $_ -Plan $plan)
                     dry_run           = $script:Options.DryRun
                 }
             })
 
+            Invoke-ChangePlan $plan $installs
             if ($script:Options.Json) {
                 Write-JsonResult $results
             } else {
@@ -1994,17 +1739,16 @@ function Invoke-Main {
                 throw "No MuMu install found for edition '$($script:Options.Edition)'."
             }
 
-            if (-not $script:Options.NoKill -and -not $script:Options.DryRun) {
-                Write-Log 'Stopping MuMu processes and services...'
-                Stop-MuMuProcesses -Installs $installs
-            }
+            $plan = New-ChangePlan
 
-            $results = @($installs | ForEach-Object { Invoke-SetupInstall -Install $_ })
+            $results = @($installs | ForEach-Object { Invoke-SetupInstall -Install $_ -Plan $plan })
             $instances = @($results | Measure-Object -Property instances_processed -Sum).Sum
             if ($instances -lt 1) {
                 throw 'No non-base MuMu instances with target config files were found.'
             }
 
+            Invoke-ChangePlan $plan $installs
+            foreach ($file in $plan.Files) { Write-Log "Setup $($file.Path)" }
             if ($script:Options.Json) {
                 Write-JsonResult $results
             } else {
@@ -2026,20 +1770,23 @@ function Invoke-Main {
                 throw "No MuMu install found for edition '$($script:Options.Edition)'."
             }
 
-            if (-not $script:Options.NoKill -and -not $script:Options.DryRun) {
-                Write-Log 'Stopping MuMu processes and services...'
-                Stop-MuMuProcesses -Installs $installs
-            }
+            $plan = New-ChangePlan
 
-            $results = @($installs | ForEach-Object { Invoke-RestoreInstall -Install $_ })
-            $restored = @($results | Measure-Object -Property files_restored -Sum).Sum
-            $registryRestored = @($results | Measure-Object -Property registry_restored -Sum).Sum
+            $results = @($installs | ForEach-Object { Invoke-RestoreInstall -Install $_ -Plan $plan })
+            Invoke-ChangePlan $plan $installs
+            $restored = $plan.Files.Count
+            $registryRestored = $plan.Registry.Count
+            foreach ($file in $plan.Files) { Write-Log "Restore $($file.Path)" }
             if ($script:Options.Json) {
                 Write-JsonResult $results
             } else {
-                Write-Host "Done. Files restored: $restored; registry associations restored: $registryRestored"
+                if ($script:Options.DryRun) { Write-Host "Would restore $restored files and $registryRestored associations." }
+                else { Write-Host "Restored $restored files and $registryRestored associations." }
             }
-            if (($restored + $registryRestored) -lt 1) { return 1 }
+            if (($restored + $registryRestored) -lt 1 -and -not ($results.backups_found -gt 0)) {
+                Write-Log 'No matching configuration backups were found.'
+                return 1
+            }
             return 0
         }
         default {
@@ -2047,6 +1794,9 @@ function Invoke-Main {
         }
     }
 }
+
+# The updater imports this standalone helper without executing a CLI action.
+if ($MyInvocation.InvocationName -eq '.') { return }
 
 try {
     $exitCode = Invoke-Main @args

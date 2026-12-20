@@ -2,10 +2,9 @@
 
 # 🐾 MuMu Magisk 1-Click
 
-### Root your MuMu Player 12 Android emulator in one click — no rooting experience needed.
+### Install Kitsune on a MuMu Player 12 Android 12 instance
 
-One command turns on MuMu's **root mode** and **writable system** so you can install **Magisk Kitsune**.
-It finds your install automatically, backs up every file it touches, and has a one-click undo.
+Use **Kitsune.bat install** for the guided Android installation. Keep the console open and approve the prompts inside the emulator. **Setup.bat** is a separate Windows settings tool. Choose the workflow you need below.
 
 [![Stars](https://img.shields.io/github/stars/Jordan231111/mumu-magisk-1click?style=social)](https://github.com/Jordan231111/mumu-magisk-1click/stargazers) ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white) ![MuMu](https://img.shields.io/badge/MuMu-Player%2012-success) ![License](https://img.shields.io/badge/License-CC%20BY--NC--ND%204.0-lightgrey) [![Telegram](https://img.shields.io/badge/Telegram-join-26A5E4?logo=telegram&logoColor=white)](https://t.me/+6EreKfc983UzMjgx)
 
@@ -13,23 +12,25 @@ It finds your install automatically, backs up every file it touches, and has a o
 
 ---
 
-> [!NOTE]
-> `Setup.bat` prepares MuMu's Windows configuration. The guarded `Kitsune.bat install` workflow also handles the Android-side system installation, pausing only for Kitsune's required on-screen confirmation.
-
 ## ⚡ Quick start
 
-### 🟢 Option A — No terminal (recommended)
+1. Install **MuMu Player 12** on Windows 10 or 11, create an **Android 12** instance and start it once. Back up anything you care about before modifying Android. Close any other instances.
+2. **[Download the ZIP](https://github.com/Jordan231111/mumu-magisk-1click/archive/refs/heads/main.zip)** and choose **Extract All**. Review the source before granting administrator access.
+3. Open the extracted folder. To install Kitsune, type `cmd` in File Explorer’s address bar, press Enter and run the command below. Setup is unnecessary for this workflow.
 
-Best for first-timers. The download includes the setup tool **and** every APK you'll need later.
+```cmd
+Kitsune.bat install
+```
 
-1. **[⬇️ Download the ZIP](https://github.com/Jordan231111/mumu-magisk-1click/archive/refs/heads/main.zip)**
-2. **Right-click the ZIP → Extract All.**
-3. Open the extracted folder and **double-click `Setup.bat`**.
-4. If Windows shows *"Windows protected your PC"*, click **More info → Run anyway** (it's an unsigned script — see [Is this safe?](#is-this-safe)).
-5. Click **Yes** on the admin prompt.
-6. When it says **`Done. Files changed: …`**, close the window and reopen MuMu. ✅
+4. Check the printed instance name and index. In MuMu's Kitsune permission dialog, choose **Remember choice forever → Allow**. The helper reopens Kitsune if its first permission request expires.
+5. In Kitsune select **Install → Direct Install (modify /system directly) → LET'S GO**. Wait for **All done!**. Leave Reboot untouched and press Enter in the console.
+6. On the first System Mode boot, grant **[SharedUID] Shell** when prompted. If you miss it, open **Superuser**, turn on **[SharedUID] Shell**, and follow the console prompt. Wait for the qualification result before closing the console.
 
-### 💻 Option B — One command (faster)
+### Windows settings only
+
+If you only want MuMu's vendor root and writable system, close MuMu and double-click **Setup.bat** in the extracted folder. Approve UAC if requested. The final count covers the configuration files and associations changed. This affects **all matching Android 12 instances** in the selected installation(s). Avoid running Setup on a qualified Kitsune guest because it can re-enable MuMu's competing root provider.
+
+### Windows settings from a terminal
 
 For anyone comfortable with a terminal. Press <kbd>Win</kbd>, type `cmd`, hit Enter, then paste this into **Command Prompt** (or **PowerShell**):
 
@@ -39,24 +40,17 @@ cmd.exe /d /c "(if not exist scripts mkdir scripts) && curl.exe -fL https://raw.
 
 Accept the admin prompt when it appears. This grabs **only** the setup script, so you'll still want the [bundled tools ↓](#-whats-bundled) for the in-Android steps.
 
-That's it for the Windows side. Next: [install Magisk inside Android ↓](#-after-setup-install-magisk-inside-android).
+For the guided Android installation, use the full ZIP and follow Quick start.
 
-Both source files are downloaded before elevation. The checked-in batch launchers unblock only their bundled PowerShell helpers and use process-scoped `RemoteSigned`; they do not download replacement code after UAC or permanently change Windows policy.
+Run the download command from a new folder. It writes the launcher and `scripts\MuMuConfig.ps1` there before elevation. The checked-in batch launchers unblock only their bundled PowerShell helpers and use process-scoped `RemoteSigned`; they do not download replacement code after UAC or permanently change Windows policy.
 
 ---
 
-## ✨ What you get
-
-- ✅ **Root mode + writable system** switched on for every instance, automatically.
-- ✅ **One action** — double-click a file (or paste one command). It asks for admin, does its thing, done.
-- ✅ **Finds MuMu for you** — works wherever it's installed, Global or Chinese edition.
-- ✅ **Safe by design** — backs up every file before changing it, and the undo restores everything.
-- ✅ **Everything bundled** — Magisk Kitsune, Zygisk, Vector, Hide My Applist, MT Manager and more, all in one download.
-- ✅ **Transparent** — plain PowerShell, no obfuscation, no hidden network calls, no persistence. [See exactly what it changes ↓](#-exactly-what-it-changes)
+## What gets verified
 
 ### Verified Kitsune system install
 
-Use a complete clone or release archive so every reviewed script and the pinned APK are present. Open the Android 12 instance you want to modify; the workflow selects the one currently running, or the most recently launched instance when none is running. If several are running, it uses the most recently started one and prints the selected name and index.
+Use a complete clone or release archive so every reviewed script and the pinned APK are present. Open the Android 12 instance you want to modify. The workflow selects the running instance or the most recently launched instance when none is running. If several are running, it uses the most recently started one and prints the selected name and index.
 
 Run one command from the extracted folder:
 
@@ -68,9 +62,7 @@ When MuMu asks for Kitsune root access, dismiss any MuMu ad covering the dialog,
 
 MuMu's vendor daemon stays available until the direct-system files pass verification. On the first System Mode boot, grant **[SharedUID] Shell** in Kitsune when requested. The helper verifies real Android Shell access before switching off MuMu root. Cleanup removes a vendor `su` only when it matches the hash captured from that instance, runs in a private mount namespace, and cold-boots to verify exactly one stable Magisk daemon. `--instance N` remains an optional troubleshooting override; normal users do not need an index.
 
-The complete install and three subsequent cold boots were verified on **MuMu Global 6.8.0 / Android 12** with the bundled APK. An interrupted preparation from the older helper was also recovered and its Direct Install option restored.
-
-Android readiness was also verified on **MuMu Global 6.8.5 / Android 12L** using three cold boots of a disposable instance, which was deleted after the test. The helper recognizes both `-v N` and `--vm MuMuPlayerGlobal-12.0-N`. It uses a successful, bounded `sys.boot_completed=1` shell probe to establish readiness even when Windows process metadata is unavailable. A missing frontend PID no longer causes a booted guest to be stopped and relaunched ([issue #7](https://github.com/Jordan231111/mumu-magisk-1click/issues/7)).
+The guided installation and three consecutive qualification boots passed on MuMu Global 6.8.24 on Windows 10 with an Android 12L (SDK 32) disposable guest. Earlier tests used Global 6.8.0 and 6.8.5. Other builds and the Chinese edition can differ. The helper recognizes both `-v N` and `--vm MuMuPlayerGlobal-12.0-N`. If MuMuManager stalls while reconnecting ADB, the helper can reuse MuMu's bundled ADB client on the reported loopback address. It compares Android boot IDs before using that connection and never resets a shared server. A successful, bounded `sys.boot_completed=1` probe is required even if Windows process metadata is missing ([issue #7](https://github.com/Jordan231111/mumu-magisk-1click/issues/7)).
 
 ---
 
@@ -81,7 +73,7 @@ You need just three things:
 1. **Windows 10 or 11.**
 2. **MuMu Player 12 installed.** New users should pick **Global** — it's in English and recommended.
    <br>👉 [Download MuMu Player 12 Global](https://raw.githubusercontent.com/Jordan231111/mumu-magisk-1click/main/MuMuInstaller_Global.exe) (bundled here) · or from the [official site](https://www.mumuplayer.com/download/).
-3. **An Android 12 instance, created and started once.** Open MuMu → **Multi-Instance Manager** → create an Android 12 instance → start it once so its files exist → then **close MuMu completely** before running setup.
+3. **An Android 12 instance, created and started once.** Open MuMu → **Multi-Instance Manager** → create an Android 12 instance → start it once so its files exist → then **close MuMu completely** for Windows Setup. Leave the target guest open for guided installation.
 
 > 💡 Chinese MuMu works too. If both editions are installed, Global is patched by default — use `Setup.bat --edition all` to do both.
 
@@ -138,7 +130,7 @@ Setup prepped the **Windows** side. The rest happens **inside MuMu**, and the tw
 
 ## ↩️ Undo / Restore
 
-Changed your mind? This restores the Windows-side configuration backups and APK associations changed by Setup. It does not uninstall Kitsune or reverse its Android system changes.
+Restore replaces managed Windows configuration files with the **first valid .bak copies**. This also reverses later edits to those files. Keep any later edits you need before restoring. Existing backups remain available for repeat restores. Restore only reinstates an association when the default is still empty and the backup matches the selected installation. It leaves a later user choice, repaired base junctions, Android files and installed apps in place. Use your instance backup to undo Android changes.
 
 **Easiest:** download the ZIP (if you haven't), then double-click **`RestoreMuMuConfig.bat`**.
 
@@ -152,11 +144,11 @@ cmd.exe /d /c "(if not exist scripts mkdir scripts) && curl.exe -fL https://raw.
 
 ## ❓ FAQ & troubleshooting
 
-#### Is this safe?
-Yes. It's plain, readable PowerShell — **no obfuscation, no encoded commands, no persistence, no firewall/hosts edits, no credential access.** It only edits MuMu's own config files (after backing each one up) and never touches anything outside MuMu. The bundled MuMu installer is the official one, [verified by automated checks](#-trust--how-the-installer-is-verified).
+#### What are the risks?
+These scripts run with administrator privileges. Windows Setup asks you to shut down active guests first. It can stop matching MuMu background processes and services, change per-user file associations, and enable vendor root. Kitsune changes Android system files. Keep a backup or an export of your instance. Review [the Windows helper](scripts/MuMuConfig.ps1), [the Android workflow](scripts/Kitsune.ps1) and [the guest script](scripts/mumu-guest-sanitize.sh) before proceeding.
 
-#### My antivirus flagged it / "Windows protected your PC"
-Common for any admin script that stops emulator processes and edits config files — it's a false positive, not malware. Click **More info → Run anyway**, or temporarily allow the file. Everything it does is visible in [`scripts/MuMuConfig.ps1`](scripts/MuMuConfig.ps1).
+#### Windows or an antivirus product blocked a file
+Stop and verify its source and integrity. A warning alone does not tell you whether a file is safe. Use a fresh copy from the reviewed repository if the contents differ.
 
 #### It says "No MuMu install found"
 MuMu 12 isn't installed where the tool can see it. Install it first ([Global download](https://www.mumuplayer.com/download/)), open it once, then re-run.
@@ -166,8 +158,11 @@ Use the current files and extract the complete ZIP before running `Setup.bat`. L
 
 If it still fails, open Command Prompt in the extracted folder, run `Setup.bat`, and share the error shown above the pause. Automation can set `MUMU_NO_PAUSE=1` to skip the final pause while preserving the exit code.
 
-#### It says "No instances were found"
-You need to **create an Android 12 instance** in MuMu's Multi-Instance Manager and **start it once** so its config files exist. Then close MuMu and re-run.
+#### No eligible instance, invalid config, or a locked file
+Create an Android 12 guest and start it once. Wait for MuMu’s updater to finish. Close the player, back up the instance, and run `Setup.bat --dry-run` to locate missing settings or invalid paths. An incomplete backup must be checked manually. Don’t replace it with a modified config. For several installations, use `--install-root` with the exact folder and specify the edition.
+
+#### Installation was interrupted
+Use the same instance and installation for every action. If Android closes Kitsune during a Play Services update, reopen Kitsune and finish Direct Install. Before Direct Install you can rerun `Kitsune.bat prepare`. After it finishes, run `Kitsune.bat finalize`. To recheck a completed installation, run `Kitsune.bat qualify --boots 3`. If ADB times out, close and restart that guest before retrying. If the helper reports a recovery or identity mismatch, preserve the recovery files and investigate before continuing.
 
 #### Kitsune only shows "Select and Patch a File"
 MuMu's root toggle enables its root provider; Kitsune still needs its own permission grant. The bundled app hides Direct Install when its root request fails, and it can retain that failed state after a missed or late permission dialog. Run `Kitsune.bat prepare`, select **Remember choice forever → Allow**, and let the helper verify root and reopen the app before continuing.
@@ -192,7 +187,7 @@ Press <kbd>Win</kbd>, type `cmd`, press Enter, paste the command, press Enter. (
 
 <br>
 
-**Per instance** (folders ending in `-base` are skipped):
+**Per Android 12 instance** in the selected edition. Both customer settings and at least one VM disk setting must exist. Booleans and integer switches keep their types. Missing optional keys are skipped.
 
 | File | Key | Set to |
 | --- | --- | --- |
@@ -225,13 +220,13 @@ For the Windows **"Associate APK files"** behavior, MuMu also writes per-user fi
 <br>
 
 - Reads the Windows uninstall registry first, including custom `InstallLocation` paths.
-- Falls back to known `Program Files\Netease` paths only if the registry lookup fails.
+- Also checks edition-specific NetEase registry entries and known `Program Files\Netease` paths on fixed drives.
 - Reads `nx_device\*\configs\install_config.json` instead of assuming one engine directory or VMS location.
 - Repairs a migrated base path only after validating one exact engine-local VDI candidate.
 - Selects the running Android 12 instance, or the most recently launched instance when none is running.
-- Patches every non-base instance under `{InstallRoot}\vms\*\configs`.
+- Setup matches only the selected edition’s numbered Android 12 folders in the configured VMS directory. Configured paths must be inside the installation. Ambiguous roots and unexpected links are refused.
 - Also updates the user-level toggle in `%APPDATA%\Netease\MuMuPlayerGlobal\configs\nx_main.json` (or `MuMuPlayer` for Chinese) when present.
-- Creates a `.bak` next to each file before the first write; Restore copies those back.
+- Validates the selected configurations together before stopping processes or writing files. Creates `.bak` copies before the first write and uses staged replacement. If a later replacement fails, the helper attempts to roll back earlier replacements. A power loss can still interrupt the group. Keep `.backup` files if rollback fails.
 
 This project is not pinned to any single MuMu build — it targets the MuMu 12 config schema and is covered by smoke tests. If a future release changes the keys, run with `--dry-run` first and [open an issue](https://github.com/Jordan231111/mumu-magisk-1click/issues) with the output.
 
@@ -247,9 +242,11 @@ Setup.bat --dry-run            :: show what would change, write nothing
 Setup.bat --edition global     :: Global only
 Setup.bat --edition chinese    :: Chinese only
 Setup.bat --edition all        :: both editions
+Setup.bat --install-root "D:\Android\MuMuPlayerGlobal-12.0"
+Kitsune.bat install --instance 3 --boots 3
 ```
 
-The same flags work on `RestoreMuMuConfig.bat`. Run a dry-run first if you're unsure.
+Restore accepts the Setup flags. Use `--json` for machine-readable Windows results. `--no-kill` leaves running processes alone. Close MuMu yourself first. Kitsune accepts `--edition`, `--install-root`, an optional numeric `--instance` and one to five `--boots`. The default is one qualification boot. Use `--help` on any launcher for details.
 
 </details>
 
@@ -260,9 +257,9 @@ The same flags work on `RestoreMuMuConfig.bat`. Run a dry-run first if you're un
 
 The bundled `MuMuInstaller_Global.exe` is the **official Windows bootstrap installer**. MuMu's API can advertise a newer player release while serving identical bootstrap bytes: on October 25, 2026 it advertised player **6.8.5** but still served the July `MuMu_6.0.1_...exe`. A bootstrap downloads the current player during installation; its filename does not pin the installed player version. This repository does not bundle a macOS DMG or an offline player image.
 
-The **Update MuMu installer** workflow runs daily at **08:37 UTC** and can also be run manually from Actions. It resolves MuMu's API, permits HTTPS redirects only through the official API/CDN, and requires a successful final EXE response. It downloads the complete file into staging and checks its size, CDN MD5, SHA-256, and valid **NetEase Authenticode signature** before replacing the bundled EXE and [installer-url.txt](installer-url.txt). An interrupted download or failed verification preserves the previous files; a failed metadata replacement rolls back the EXE. Identical downloads produce no commit, while a new advertised release still updates metadata if the bootstrap is unchanged.
+The **Update MuMu installer** workflow runs daily at **08:37 UTC** and can also be run manually from Actions. It resolves MuMu's API, permits HTTPS redirects only through the official API/CDN, and requires a successful final EXE response. It downloads the complete file into staging and checks its size, CDN MD5, SHA-256, and valid **NetEase Authenticode signature** before replacing the bundled EXE and [installer-url.txt](installer-url.txt). The standalone download and the updater use the same verification and publication logic. A failed transfer leaves the previous files in place. Publication replaces changed files individually and attempts rollback on failure. Preserve any reported recovery backup and rerun verification if publication is interrupted. Identical downloads produce no commit, while a new advertised release still updates metadata if the bootstrap is unchanged.
 
-After the updated checkout passes the regression suites, the workflow commits these two files directly to the default branch using `GITHUB_TOKEN`. It does not wait for a bot PR to be approved or merged. Publication uses a normal push; branch protection or a concurrent branch update makes the job fail visibly. The existing installer PR #6 can be closed after this workflow is deployed. Ordinary CI verifies the committed file against its recorded hashes and signature without requiring it to match a moving upstream release.
+After the updated checkout passes the regression suites, the workflow commits these two files directly to the default branch using `GITHUB_TOKEN`. It does not wait for a bot PR to be approved or merged. Publication uses a normal push; branch protection or a concurrent branch update makes the job fail visibly. Ordinary CI verifies the committed file against its recorded hashes and signature without requiring it to match a moving upstream release.
 
 To refresh or verify the download locally:
 
@@ -294,10 +291,13 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests\OneCommand.T
 
 Run `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tests\Run.Tests.ps1` for the regression suites used by CI. They build temporary Global and Chinese fixtures, use isolated registry keys, and verify discovery, setup, restore, boot detection, and installer updates. Coverage includes both MuMu process formats, absent process metadata, failed boot probes, interrupted downloads, invalid signatures, unchanged bootstraps, metadata-only releases, and rollback if one file cannot be replaced. Existing coverage includes UTF-8 preservation, dry runs, instance selection, process timeouts, guest recovery, and Kitsune authorization/finalization order. Launcher tests use help commands and dummy helpers when already elevated. README command tests use curl with local fixture URLs. Selected suites also run in PowerShell 7. The normal regression suites clean up their fixtures and never install or launch MuMu. Run the smoke suite without `-SkipDownload` to additionally check live download resolution.
 
-The separate live boot test is opt-in and requires an installed Android 12 engine. It creates a fresh instance, verifies three cold boots, then shuts down and deletes only that instance in a `finally` block and checks the original directory inventory:
+Benchmark isolated fixtures with `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tests\Benchmark.ps1 -Runs 5`. The timings are warm medians in milliseconds after one warm-up. Setup reuses existing backups. Polling uses simulated Manager and CIM results. The separate launcher measurement starts fresh Windows processes. There are no CI timing thresholds.
+
+**Live tests are opt-in.** Run only on a machine authorized for disposable Android 12 instances. Close other players and avoid creating, deleting or renaming instances during the test. The test checks a free index with Manager and the directory list, verifies the new guest’s identity, then checks that identity again before cleanup. If ownership becomes uncertain the test refuses deletion. Inspect the reported test name manually in that case. `-TestConfiguration` tests a forced write failure and byte-for-byte restoration on that guest only. `-KitsuneInstall` also runs the actual interactive launcher, pinning the automatically selected test index. Each `-Boots` count applies separately to ordinary boots and Kitsune qualification.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tests\Boot.Integration.Tests.ps1 -InstallRoot 'C:\Program Files\Netease\MuMuPlayerGlobal-12.0' -Boots 3
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tests\Boot.Integration.Tests.ps1 -Boots 3 -TestConfiguration -KitsuneInstall
 ```
 
 </details>

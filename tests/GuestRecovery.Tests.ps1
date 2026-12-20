@@ -87,7 +87,29 @@ rm -f "$CASE_DIR/started"
 (enable_vendor_daemon_for_prepare)
 test -f "$CASE_DIR/started"
 cmp -s "$RC" "$CASE_DIR/original.rc"
-echo 'Guest recovery tests passed (6 scenarios).'
+new_case finalize
+(disable_vendor_daemon)
+cmp -s "$RECOVERY/init.rc.before" "$CASE_DIR/original.rc"
+cp "$RC" "$CASE_DIR/disabled.rc"
+(disable_vendor_daemon)
+cmp -s "$RC" "$CASE_DIR/disabled.rc"
+printf '\n# unrelated change\n' >> "$RC"
+cp "$RC" "$CASE_DIR/changed.rc"
+if (disable_vendor_daemon) > "$CASE_DIR/error" 2>&1; then exit 93; fi
+grep -q SANITIZE_REFUSED "$CASE_DIR/error"
+cmp -s "$RC" "$CASE_DIR/changed.rc"
+
+new_case corrupted_original
+printf 'partial\n' > "$RECOVERY/init.rc.before"
+if (disable_vendor_daemon) > "$CASE_DIR/error" 2>&1; then exit 94; fi
+grep -q SANITIZE_REFUSED "$CASE_DIR/error"
+cmp -s "$RC" "$CASE_DIR/original.rc"
+
+new_case invalid_identity
+printf 'broken\n' > "$RECOVERY/vendor.sha256"
+if (validate_vendor_hash) > "$CASE_DIR/error" 2>&1; then exit 95; fi
+grep -q SANITIZE_REFUSED "$CASE_DIR/error"
+echo 'Guest recovery tests passed (9 scenarios).'
 '@
     $testScript = Join-Path $testRoot 'recovery.sh'
     [IO.File]::WriteAllText($testScript, ($source.Substring(0, $dispatch) + $fixture).Replace("`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
