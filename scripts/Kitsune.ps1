@@ -992,13 +992,30 @@ function Test-SystemModeRunning {
     return ((Test-CommandSuccess $result) -and $result.Text -ceq $marker)
 }
 
+function Get-AdbIdentity {
+    param([Parameter(Mandatory = $true)]$Context)
+
+    # On the first System Mode boot, get-state can return "device" before
+    # adbd has finished restarting. Retry only the read-only identity probe.
+    $deadline = (Get-ClockMs) + 15000
+    do {
+        $identity = Invoke-Manager -Context $Context -Arguments @(
+            'adb', '-v', $Context.Instance, '-c', 'shell id -u'
+        ) -Description 'Android Shell identity check' -TimeoutSeconds 5 -Deadline $deadline -AllowFailure
+        if ((Test-CommandSuccess $identity) -and -not $identity.ErrorText) {
+            if ($identity.Text -cin @('0','2000')) { return $identity.Text }
+            throw "Unexpected ADB identity on instance $($Context.Instance): $($identity.Text)"
+        }
+        if ($identity.TimedOut -and -not $Context.AdbTransport -and (Test-ExistingAdbTransport $Context $deadline)) { continue }
+        Wait-UntilNextProbe $deadline 500
+    } while ((Get-ClockMs) -lt $deadline)
+    throw "Could not verify Android Shell identity on instance $($Context.Instance) within 15 seconds. Exit $($identity.ExitCode). $($identity.Text) $($identity.ErrorText)"
+}
+
 function Test-KitsuneShellAuthorization {
     param([Parameter(Mandatory = $true)]$Context)
 
-    $identity = Invoke-Manager -Context $Context -Arguments @(
-        'adb', '-v', $Context.Instance, '-c', 'shell id -u'
-    ) -Description 'Android Shell identity check' -TimeoutSeconds 5 -AllowFailure
-    if (-not (Test-CommandSuccess $identity) -or $identity.Text -cne '2000') { return $false }
+    if ((Get-AdbIdentity $Context) -cne '2000') { return $false }
     # A cold boot returns ADB to UID 2000, even with MuMu root enabled. Request
     # that UID's actual Magisk grant. MuMuManager sh is a privileged vendor channel
     # and cannot establish that ordinary Android Shell is authorized.
@@ -1021,8 +1038,7 @@ function Ensure-KitsuneShellAuthorization {
     }
     # A resumed finalize can still have root ADB from its system-file gate.
     # Verify the real shell user's grant, never root's unconditional access.
-    $identity = Invoke-Manager $Context @('adb','-v',$Context.Instance,'-c','shell id -u') -TimeoutSeconds 5
-    if ($identity.Text -ne '2000') {
+    if ((Get-AdbIdentity $Context) -ceq '0') {
         [void](Invoke-Manager $Context @('adb','-v',$Context.Instance,'-c','unroot') -Description 'Restore Android Shell identity' -TimeoutSeconds 5 -AllowFailure)
         Wait-ForManagerAdb $Context
     }

@@ -218,6 +218,57 @@ try {
         try { Invoke-Manager $ctx @('adb','-v','0','-c','shell id -u') | Out-Null } catch { $refused = $true }
         Assert-True ($refused -and $script:Invocations -eq 0) 'A stale connection was used after another boot.'
     }
+    & {
+        . $definitions
+        $ctx = [pscustomobject]@{ Instance='' }
+        $one = [pscustomobject]@{index='1';name='first';android_version='12.0';started=2;last_launch_timestamp=10;is_process_started=$true}
+        $two = [pscustomobject]@{index='2';name='second';android_version='12.0';started=1;last_launch_timestamp=20;is_process_started=$true}
+        $script:Candidates = @($two,$one)
+        $script:LogIndex = $null
+        $script:Prompts = 0
+        function Get-AllInstanceInfo { $script:Candidates }
+        function Get-LastLaunchedInstanceFromLogs { $script:LogIndex }
+        function Read-Host { $script:Prompts++; return '2' }
+        Assert-True ((Resolve-TargetInstance $ctx) -ceq '1') 'Latest running guest lost to a newer timestamp.'
+        $one.is_process_started = $false
+        $two.is_process_started = $false
+        Assert-True ((Resolve-TargetInstance $ctx) -ceq '2') 'Last launched guest was ignored.'
+        $two.last_launch_timestamp = 10
+        $script:LogIndex = '1'
+        Assert-True ((Resolve-TargetInstance $ctx) -ceq '1') 'Launch logs did not resolve tied timestamps.'
+        $script:LogIndex = $null
+        Assert-True ((Resolve-TargetInstance $ctx) -ceq '2' -and $script:Prompts -eq 1) 'Ambiguous history did not ask for a guest.'
+        $script:Candidates = @($one)
+        $one.last_launch_timestamp = 0
+        Assert-True ((Resolve-TargetInstance $ctx) -ceq '1' -and $script:Prompts -eq 1) 'Single eligible guest required an unnecessary prompt.'
+    }
+    & {
+        . $definitions
+        $script:Reads = 0
+        $script:Elapsed = 0
+        $script:AlwaysClosed = $false
+        function Get-ClockMs { $script:Elapsed }
+        function Start-Sleep { param($Milliseconds) $script:Elapsed += $Milliseconds }
+        function Invoke-Manager {
+            param($Context,$Arguments,$Deadline,$TimeoutSeconds,[switch]$AllowFailure)
+            if (($Arguments -join ' ') -ne 'adb -v 3 -c shell id -u' -or -not $AllowFailure -or $Deadline -ne 15000 -or $TimeoutSeconds -gt 5) {
+                throw 'Unexpected identity command or deadline.'
+            }
+            $script:Reads++
+            if ($script:Reads -gt 35) { throw 'Unbounded retries.' }
+            if ($script:AlwaysClosed -or $script:Reads -eq 1) {
+                return [pscustomobject]@{ExitCode=1;Text='2000';ErrorText='error: closed'}
+            }
+            [pscustomobject]@{ExitCode=0;Text='2000';ErrorText=''}
+        }
+        $ctx = [pscustomobject]@{Instance='3'}
+        Assert-True ((Get-AdbIdentity $ctx) -ceq '2000' -and $script:Reads -eq 2) 'A dropped first Shell connection was accepted or not retried.'
+        $script:Elapsed = 0
+        $script:AlwaysClosed = $true
+        $message = ''
+        try { Get-AdbIdentity $ctx | Out-Null } catch { $message = $_.Exception.Message }
+        Assert-True ($message -match 'error: closed' -and $script:Elapsed -eq 15000) 'Persistent transport failure did not stop with the original diagnostic.'
+    }
     Write-Host "Boot regression tests passed ($script:Assertions assertions)."
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)
