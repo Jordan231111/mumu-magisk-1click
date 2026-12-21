@@ -87,6 +87,38 @@ try {
 
     & {
         . $configDefinitions
+        $script:Options = @{ UserDataRoot = (Join-Path $testRoot 'profile [ads]'); DryRun = $true }
+        $script:Editions = @{ global = @{ UserConfigFolder='MuMuPlayerGlobal' }; chinese = @{ UserConfigFolder='MuMuPlayer' } }
+        $cache = Join-Path $script:Options.UserDataRoot 'MuMuPlayerGlobal\data\startupImage\imageManager.json'
+        $other = Join-Path $script:Options.UserDataRoot 'MuMuPlayer\data\startupImage\imageManager.json'
+        Assert-True ((Set-MuMuStartupPrivacy global) -eq 'absent') 'An absent campaign cache was created.'
+        $original = '{"info":[{"campaignId":"active","display":true,"appName":"\u4e2d"},{"campaignId":"old","display":false}],"unrelated":7}'
+        foreach ($file in $cache,$other) {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+            [IO.File]::WriteAllText($file,$original)
+        }
+        Assert-True ((Set-MuMuStartupPrivacy global) -eq 'would-disable' -and [IO.File]::ReadAllText($cache) -ceq $original -and
+            -not [IO.File]::Exists("$cache.bak") -and -not [IO.FileInfo]::new($cache).IsReadOnly) 'Preview modified startup ads.'
+        $script:Options.DryRun = $false
+        foreach ($bad in @('{"info":{}}','{"info":[{"campaignId":"ok","display":true},{"display":true}]}',
+            '{"info":[{"campaignId":"wrong","display":"false"}]}','{')) {
+            [IO.File]::WriteAllText($cache,$bad)
+            $failed = $false
+            try { [void](Set-MuMuStartupPrivacy global) } catch { $failed = $true }
+            Assert-True ($failed -and [IO.File]::ReadAllText($cache) -ceq $bad -and -not [IO.File]::Exists("$cache.bak")) 'Unknown campaign data was changed.'
+        }
+        [IO.File]::WriteAllText($cache,$original)
+        Assert-True ((Set-MuMuStartupPrivacy global) -eq 'disabled') 'Campaigns were not disabled.'
+        $patched = Read-JsonFile $cache
+        Assert-True ($patched.info.Count -eq 2 -and $patched.info[0].display -is [bool] -and -not $patched.info[0].display -and
+            -not $patched.info[1].display -and $patched.info[0].appName -ceq [string][char]0x4E2D -and $patched.unrelated -eq 7) 'Unrelated cache data changed.'
+        Assert-True ((Set-MuMuStartupPrivacy global) -eq 'unchanged' -and [IO.FileInfo]::new($cache).IsReadOnly -and
+            [IO.File]::ReadAllText("$cache.bak") -ceq $original -and [IO.File]::ReadAllText($other) -ceq $original -and
+            -not [IO.FileInfo]::new($other).IsReadOnly) 'Repeat modified the backup or affected the other edition.'
+    }
+
+    & {
+        . $configDefinitions
         $script:Options = @{ Json = $false; DryRun = $false; NoKill = $false; Edition = 'auto'; Action = 'Setup' }
         $script:StopIds = @()
         $script:ProcessLookups = 0
@@ -421,15 +453,75 @@ try {
         }
         function Launch-Kitsune { param($Context) $script:Events += 'app' }
         function Ensure-KitsuneShellAuthorization { param($Context) $script:Events += 'shell-grant' }
-        function Invoke-QualificationBoots { param($Context) $script:Events += 'qualify' }
+        function Invoke-QualificationBoots {
+            param($Context)
+            $script:Events += 'qualify'
+            if ($script:FailQualification) { throw 'Qualification failed.' }
+        }
+        function Invoke-PrivacySetup {
+            param($Context)
+            if ($Context.Instance -cne '7') { throw 'Privacy used the wrong instance.' }
+            $script:Events += 'privacy'
+        }
         $script:Events = @()
         Invoke-Finalize
-        Assert-True (($script:Events -join ',') -eq 'start,sdk,push,gate,disable-daemon,shell-grant,stop,root=False,qualify') 'Finalization disabled vendor root before verifying the system install and Shell grant.'
+        $finalize = 'start,sdk,push,gate,disable-daemon,shell-grant,stop,root=False,qualify'
+        Assert-True (($script:Events -join ',') -eq "$finalize,privacy") 'Finalization must verify root and cold boot before privacy changes.'
+        $script:Events = @()
+        $script:Options.NoDebloat = $true
+        Invoke-Finalize
+        Assert-True (($script:Events -join ',') -eq $finalize) 'Opting out changed the root workflow or still applied privacy changes.'
+        $script:Options.NoDebloat = $false
+        $script:FailQualification = $true
+        $script:Events = @()
+        $refused = $false
+        try { Invoke-Finalize } catch { $refused = $true }
+        Assert-True ($refused -and ($script:Events -join ',') -eq $finalize) 'Privacy ran after a failed qualification.'
+        $script:FailQualification = $false
         $script:Events = @()
         $script:GatePasses = $false
         $refused = $false
         try { Invoke-Finalize } catch { $refused = $true }
         Assert-True ($refused -and ($script:Events -join ',') -eq 'start,sdk,push,gate,app') 'A failed install gate disabled the vendor daemon.'
+    }
+
+    & {
+        . $kitsuneDefinitions
+        $ctx = [pscustomobject]@{ Instance='7'; Install=@{edition='global'} }
+        $script:RemoteSanitizer = '/data/local/tmp/mumu-magisk-test.sh'
+        $script:Upload = @{ Context=$ctx; Path=$script:RemoteSanitizer; Hash=('a' * 64) }
+        $script:Calls = $script:Desktop = 0
+        function Assert-ManagerIdentity { param($Context) if ($Context -ne $ctx) { throw 'Wrong instance' } }
+        function Invoke-ManagerShell {
+            param($Context,$Command,$TimeoutSeconds,[switch]$AllowFailure)
+            $script:Calls++
+            if ($Context -ne $ctx -or $TimeoutSeconds -gt 60) { throw 'Wrong target or missing deadline.' }
+            return $script:Reply
+        }
+        function Invoke-ConfigHelper {
+            param($Action,$Install)
+            if ($Action -eq 'StartupPrivacy' -and $Install -eq $ctx.Install) { $script:Desktop++ }
+            return 'disabled'
+        }
+        $marker = 'PRIVACY_OK hosts=filtered store=disabled usage=restricted'
+        foreach ($case in 'extra','duplicate','failed','timeout','stderr','empty') {
+            $script:Reply = @{ ExitCode=0; TimedOut=$false; Text=$marker; ErrorText='' }
+            switch ($case) {
+                'extra' { $script:Reply.Text = "unexpected`n$marker" }
+                'duplicate' { $script:Reply.Text += "`n$marker" }
+                'failed' { $script:Reply.ExitCode = 1 }
+                'timeout' { $script:Reply.TimedOut = $true }
+                'stderr' { $script:Reply.ErrorText = 'error' }
+                'empty' { $script:Reply.Text = '' }
+            }
+            $before = $script:Calls
+            $refused = $false
+            try { Invoke-PrivacySetup $ctx } catch { $refused = $_.Exception.Message -match 'Kitsune passed qualification' }
+            Assert-True ($refused -and $script:Calls -eq $before+1 -and $script:Desktop -eq 0) "Invalid privacy result accepted or retried: $case"
+        }
+        $script:Reply.Text = $marker
+        Invoke-PrivacySetup $ctx
+        Assert-True ($script:Desktop -eq 1) 'Windows privacy did not follow a verified guest result.'
     }
 
     $emptyRegistry = 'Registry::HKEY_CURRENT_USER\Software\mumu-correctness-no-install-' + [Guid]::NewGuid().ToString('N')

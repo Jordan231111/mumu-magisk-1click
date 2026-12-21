@@ -8,6 +8,7 @@ $script:Options = @{
     ApkPath     = $null
     GuestScript = $null
     Boots       = 1
+    NoDebloat   = $false
 }
 
 $script:ExpectedApkSha256 = 'fac319d2de262fcfff1684e13e1a5c61c486d2a773a7a8ffcfdbfe6f763a7fd4'
@@ -78,6 +79,10 @@ function Read-Arguments {
                 $script:Options.Boots = [int]$args[$i]
                 continue
             }
+            '^-{1,2}no-debloat$' {
+                $script:Options.NoDebloat = $true
+                continue
+            }
             '^-{1,2}help$' {
                 $help = $true
                 continue
@@ -91,6 +96,9 @@ function Read-Arguments {
 
     if ($help) { $script:Options.Action = 'Help' }
     $script:Options.Action = ([string]$script:Options.Action).ToLowerInvariant()
+    if ($script:Options.NoDebloat -and $script:Options.Action -notin @('install','finalize','help')) {
+        throw '--no-debloat applies only to install or finalize.'
+    }
     switch ($script:Options.Edition) {
         'g' { $script:Options.Edition = 'global' }
         'cn' { $script:Options.Edition = 'chinese' }
@@ -264,7 +272,10 @@ function Invoke-ConfigHelper {
         if ($Action -eq 'FindInstall') {
             $script:Options.InstallRoot = $Root
             Find-MuMuInstall $Edition
-        } else { Repair-MuMuBaseImagePaths $Install }
+        } elseif ($Action -eq 'StartupPrivacy') {
+            Set-MuMuStartupPrivacy -Edition $Install.edition
+        } elseif ($Action -eq 'RepairBasePaths') { Repair-MuMuBaseImagePaths $Install }
+        else { throw "Unknown configuration action: $Action" }
     } $Action $script:Options.Edition $script:Options.InstallRoot $Install
 }
 
@@ -1369,6 +1380,36 @@ function Invoke-QualificationBoots {
     }
 }
 
+function Invoke-PrivacySetup {
+    param([Parameter(Mandatory = $true)]$Context)
+
+    Write-Step "Filtering MuMu promotions and reporting on instance $($Context.Instance)"
+    try {
+        Assert-ManagerIdentity $Context
+        $upload = $script:Upload
+        if (-not $upload -or $upload.Context -ne $Context -or $upload.Path -cne $script:RemoteSanitizer -or
+            $upload.Hash -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Missing verified guest helper.' }
+        # Run once. Replaying a timed-out settings change could race its rollback.
+        $command = 'p=' + $upload.Path + '; test ! -L "$p" && test "$(sha256sum "$p" | cut -d " " -f1)" = ' + $upload.Hash + ' && exec "$p" privacy 2>&1'
+        $result = Invoke-ManagerShell $Context ('/system/bin/su -c ' + (ConvertTo-ShellSingleQuoted $command)) -TimeoutSeconds 60 -AllowFailure
+        if (-not (Test-CommandSuccess $result) -or $result.ErrorText -or
+            $result.Text -cnotmatch '\APRIVACY_OK hosts=(filtered|custom) store=(disabled|unchanged) usage=(restricted|unchanged)\z') {
+            throw "Privacy verification failed (exit $($result.ExitCode)). $($result.Text) $($result.ErrorText)"
+        }
+        $hostsState, $storeState, $usageState = $Matches[1], $Matches[2], $Matches[3]
+        if ($hostsState -eq 'custom') { Write-Warning 'Preserved a custom Android hosts file. MuMu domain rules were skipped.' }
+        Write-Step "MuMu domains $hostsState, MuMu Store $storeState, launcher usage access $usageState."
+    } catch {
+        throw "Kitsune passed qualification. Privacy setup was incomplete. Retry with Kitsune.bat debloat --edition $($Context.Install.edition) --instance $($Context.Instance). $($_.Exception.Message)"
+    }
+    try {
+        $startup = Invoke-ConfigHelper 'StartupPrivacy' $Context.Install
+        Write-Step "Windows startup ad cache for MuMu $($Context.Install.edition): $startup."
+    } catch {
+        Write-Warning "Could not update MuMu's Windows startup ad cache. $($_.Exception.Message)"
+    }
+}
+
 function Invoke-Finalize {
     param($Context)
     Assert-Administrator
@@ -1402,6 +1443,7 @@ function Invoke-Finalize {
     Stop-Instance -Context $context
     Set-InstanceSettings -Context $context -VendorRootEnabled $false
     Invoke-QualificationBoots -Context $context
+    if (-not $script:Options.NoDebloat) { Invoke-PrivacySetup $context }
     Write-Host ''
     Write-Host "Kitsune $script:ExpectedVersionName is qualified on instance $($context.Instance)." -ForegroundColor Green
     Write-Host 'MuMu vendor root is OFF, the system disk remains writable, and the vendor collision checks passed.'
@@ -1415,10 +1457,14 @@ function Invoke-Qualify {
         throw 'Qualification requires MuMu root off and system writable. Run finalize after the direct-system install.'
     }
     Invoke-QualificationBoots -Context $context
+    if ($script:Options.Action -eq 'debloat') { Invoke-PrivacySetup $context }
     Write-Host "Qualified $($script:Options.Boots) cold boot(s) for instance $($context.Instance)." -ForegroundColor Green
 }
 
 function Invoke-Install {
+    if (-not $script:Options.NoDebloat) {
+        Write-Step 'After root verification, the installer will reduce MuMu ads and reporting, including cached startup ads for this edition.'
+    }
     $target = Invoke-Prepare
     $answer = Read-Host 'After Direct Install says Done, press Enter'
     if ($null -eq $answer) { throw 'No interactive confirmation. Run finalize after Direct Install finishes.' }
@@ -1432,20 +1478,25 @@ Usage:
   Kitsune.bat prepare  [--instance INDEX] [--edition global|chinese]
   Kitsune.bat finalize [--instance INDEX] [--edition global|chinese] [--boots 1..5]
   Kitsune.bat qualify  [--instance INDEX] [--edition global|chinese] [--boots 1..5]
+  Kitsune.bat debloat  [--instance INDEX] [--edition global|chinese] [--boots 1..5]
 
 Actions:
   install   Run prepare and finalize from one .bat command, pausing for the in-app step.
   prepare   Repair verified MuMu base paths, enable MuMu root + writable system,
             capture vendor su, install the exact v31 APK, and verify the app has root.
   finalize  Verify Direct Install, authorize Shell on the first System Mode boot,
-            then turn MuMu root off and qualify a clean cold boot.
+            then turn MuMu root off, qualify a clean cold boot and apply privacy settings.
   qualify   Repeat root-off cold-boot collision checks without changing root settings.
+  debloat   Qualify an existing installation, then limit MuMu ads and reporting.
+            Keeps Android DNS, custom hosts files and game ad services unchanged.
+            Disables cached Windows startup campaigns across the selected edition.
 
 Options:
   --instance INDEX       Optional override. By default, use the last/current MuMu instance.
   --edition VALUE        auto (default), global, or chinese.
   --install-root PATH    Use a specific MuMu install root.
   --boots N              Qualification cold boots, 1 to 5 (default: 1).
+  --no-debloat           Skip privacy changes during install or finalize.
   --apk PATH             Alternate path to the exact verified v31.0-25fa2159 APK.
   --guest-script PATH    Test/development override for the checked-in guest sanitizer.
 
@@ -1463,7 +1514,8 @@ function Invoke-Main {
         'Prepare' { [void](Invoke-Prepare); return }
         'Finalize' { Invoke-Finalize; return }
         'Qualify' { Invoke-Qualify; return }
-        default { throw "Unknown action '$($script:Options.Action)'. Use install, prepare, finalize, or qualify." }
+        'Debloat' { Invoke-Qualify; return }
+        default { throw "Unknown action '$($script:Options.Action)'. Use install, prepare, finalize, qualify, or debloat." }
     }
 }
 

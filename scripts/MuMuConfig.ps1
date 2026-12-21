@@ -920,6 +920,44 @@ function Patch-VmConfig { param($Json,[switch]$CheckOnly) Invoke-SettingPatch $J
 function Patch-ShellConfig { param($Json,[switch]$CheckOnly) Invoke-SettingPatch $Json Shell -CheckOnly:$CheckOnly }
 function Patch-NxMainConfig { param($Json,[switch]$CheckOnly) Invoke-SettingPatch $Json Main -CheckOnly:$CheckOnly }
 
+function Patch-StartupCampaigns {
+    param($Json, [switch]$CheckOnly)
+    if ($Json.info -isnot [array]) { throw 'Unrecognized startup image list.' }
+    $changes = @(foreach ($entry in $Json.info) {
+        if ($entry -isnot [pscustomobject] -or $entry.campaignId -isnot [string] -or
+            -not $entry.campaignId.Trim() -or $entry.display -isnot [bool]) {
+            throw 'Unrecognized startup campaign. Leaving the cache alone.'
+        }
+        if (-not $CheckOnly -and $entry.display) {
+            $entry.display = $false
+            $entry.campaignId
+        }
+    })
+    [pscustomobject]@{ changes=$changes; missing_paths=@() }
+}
+
+function Set-MuMuStartupPrivacy {
+    param([ValidateSet('global','chinese')][string]$Edition)
+    $userRoot = Get-UserDataRoot
+    if (-not $userRoot) { return 'absent' }
+    $profileName = $script:Editions[$Edition].UserConfigFolder
+    $path = [IO.Path]::Combine((Assert-LocalPath $userRoot),$profileName,'data\startupImage\imageManager.json')
+    Assert-NoLinks $path
+    if (-not [IO.File]::Exists($path)) { return 'absent' }
+    $plan = New-ChangePlan
+    $cache = Invoke-JsonPatchFile $path ${function:Patch-StartupCampaigns} $plan
+    if (-not $cache.would_change) { return 'unchanged' }
+    if ($script:Options.DryRun) { return 'would-disable' }
+    if ([IO.FileInfo]::new($path).IsReadOnly) { throw 'The startup image cache is already read-only.' }
+    Invoke-ChangePlan $plan
+    # MuMu refreshes these flags on launch. Protect only the campaign cache
+    # we just published, never the profile directory or installation files.
+    Assert-FileUnchanged @{ Path=$path; Original=$plan.Files[0].Bytes }
+    [IO.FileInfo]::new($path).IsReadOnly = $true
+    if (-not [IO.FileInfo]::new($path).IsReadOnly) { throw 'Could not protect the startup image cache.' }
+    return 'disabled'
+}
+
 function Get-InstanceDirectories {
     param($Install,[string]$Instance)
     $vms = $Install.vms_path

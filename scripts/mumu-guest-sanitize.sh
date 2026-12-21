@@ -217,30 +217,35 @@ select_vendor_daemon() {
         fail "expected exactly one known su_daemon declaration"
 }
 
-ensure_init_writable() {
+ensure_system_writable() {
     if ! grep -qE '^[^ ]+ /system [^ ]+ rw,' /proc/mounts; then
         mount -o rw,remount /system 2>/dev/null ||
             mount -o remount,rw /system 2>/dev/null ||
             fail "/system did not remount read-write"
     fi
+}
+
+ensure_init_writable() {
+    ensure_system_writable
     test -w "$RC" || fail "$RC is not writable"
 }
 
-replace_init() {
+replace_guest_file() {
     # Keep the existing file intact through construction. Confirm metadata and
     # the security label before renaming on the same filesystem.
-    NEW_RC="$(mktemp "$RC.XXXXXX")" || fail "cannot stage the service file"
-    if ! cp -p "$RC" "$NEW_RC" || ! cat "$1" > "$NEW_RC" || ! cmp -s "$1" "$NEW_RC"; then
-        rm -f "$NEW_RC"
-        fail "could not stage service file"
+    NEW_FILE="$(mktemp "$2.XXXXXX")" || fail "cannot stage $2"
+    if ! cp -p "$2" "$NEW_FILE" || ! cat "$1" > "$NEW_FILE" || ! cmp -s "$1" "$NEW_FILE"; then
+        rm -f "$NEW_FILE"
+        fail "could not stage $2"
     fi
-    if test "$(stat -c '%u:%g:%a' "$RC")" != "$(stat -c '%u:%g:%a' "$NEW_RC")" ||
-       test "$(ls -Z "$RC" | awk '{print $1}')" != "$(ls -Z "$NEW_RC" | awk '{print $1}')"; then
-        rm -f "$NEW_RC"
-        fail "service file permissions or security context would change"
+    if test "$(stat -c '%u:%g:%a' "$2")" != "$(stat -c '%u:%g:%a' "$NEW_FILE")" ||
+       test "$(ls -Z "$2" | awk '{print $1}')" != "$(ls -Z "$NEW_FILE" | awk '{print $1}')" ||
+       test -L "$2" || ! cmp -s "$2" "$3"; then
+        rm -f "$NEW_FILE"
+        fail "$2 changed or its permissions or security context would change"
     fi
-    mv -f "$NEW_RC" "$RC" || fail "could not publish service file"
-    cmp -s "$1" "$RC" || fail "service file verification failed"
+    mv -f "$NEW_FILE" "$2" || { rm -f "$NEW_FILE"; fail "could not publish $2"; }
+    cmp -s "$1" "$2" || fail "$2 verification failed"
 }
 
 enable_vendor_daemon_for_prepare() {
@@ -263,7 +268,7 @@ enable_vendor_daemon_for_prepare() {
         cmp -s "$TMP" "$RC" ||
             fail "vendor init RC differs from the recorded preparation edit"
         ensure_init_writable
-        replace_init "$RECOVERY/init.rc.before"
+        replace_guest_file "$RECOVERY/init.rc.before" "$RC" "$TMP"
         sync
         echo "RESTORED_VENDOR_INIT rc=$RC"
     fi
@@ -306,7 +311,7 @@ disable_vendor_daemon() {
         sed -n "/$SED_SERVICE_PATTERN/,/^service /p" "$TMP" |
             grep -qE '^[[:space:]]+disabled([[:space:]]|$)' ||
             fail "failed to construct the disabled service stanza"
-        replace_init "$TMP"
+        replace_guest_file "$TMP" "$RC" "$RECOVERY/init.rc.before"
     fi
 
     sync
@@ -359,7 +364,167 @@ remove_vendor_clients_private() {
     echo "CLIENT_SANITIZE_OK removed=$REMOVED recovery=$RECOVERY"
 }
 
+# Only MuMu domains used for launcher campaigns, the Store and reporting.
+# Keep Android DNS and third-party ad services used by games untouched.
+privacy_rules() {
+    cat <<'RULES'
+
+# MuMu Magisk 1-Click - MuMu promotions and reporting
+0.0.0.0 api.mumuglobal.com
+0.0.0.0 api.mumu.nie.netease.com
+0.0.0.0 store-api.mumu.163.com
+0.0.0.0 store-api.mumuglobal.com
+0.0.0.0 report-api.mumuplayer.com
+0.0.0.0 report.mumu.nie.netease.com
+RULES
+}
+
+stock_hosts() {
+    # Preserve custom mappings and hosts modules. Accept only the ordinary
+    # Android loopback entries, comments and blank lines.
+    awk '
+        /^[[:space:]]*(#|$)/ { next }
+        $1 == "127.0.0.1" && $2 == "localhost" && NF == 2 { local4=1; next }
+        $1 == "::1" && ($2 == "ip6-localhost" || $2 == "localhost") && NF == 2 { next }
+        { invalid=1 }
+        END { exit !(local4 && !invalid) }
+    ' "$1"
+}
+
+filter_hosts() {
+    HOSTS_STATUS=custom
+    test ! -L "$HOSTS" && test -f "$HOSTS" &&
+        test "$(stat -c '%u:%g:%a:%h' "$HOSTS")" = '0:0:644:1' || return 0
+    if grep -qF " $HOSTS " /proc/self/mounts; then return 0; fi
+    if ! test -e "$original"; then
+        stock_hosts "$HOSTS" || return 0
+        save_original "$HOSTS" "$original"
+    fi
+    TEMP_HOSTS="$(mktemp "$RECOVERY/hosts.XXXXXX")"
+    cat "$original" > "$TEMP_HOSTS"
+    privacy_rules >> "$TEMP_HOSTS"
+    if ! cmp -s "$TEMP_HOSTS" "$HOSTS"; then
+        cmp -s "$original" "$HOSTS" || return 0
+        ensure_system_writable
+        replace_guest_file "$TEMP_HOSTS" "$HOSTS" "$original"
+    fi
+    HOSTS_STATUS=filtered
+}
+
+package_path() {
+    # A missing package returns 1 with empty output. Reject transport
+    # errors even if they also printed what looks like a valid path.
+    if path_result="$(pm path --user 0 "$1" 2>&1)"; then
+        printf '%s\n' "$path_result"
+    else
+        test "$?" = 1 && test -z "$path_result" || fail "cannot query $1"
+    fi
+}
+
+store_user_state() {
+    snapshot="$(dumpsys -t 4 package com.mumu.store)" || fail "could not inspect MuMu Store"
+    printf '%s\n' "$snapshot" | awk '
+        /^    User 0: .* installed=true / {
+            for (i=1; i<=NF; i++) if ($i ~ /^enabled=[0-4]$/) print substr($i,9)
+        }
+    '
+}
+
+restriction_stamp() {
+    # Android 12 can store the per-user state as binary XML. Observe
+    # publication without parsing or writing Android's package database.
+    restrictions=/data/system/users/0/package-restrictions.xml
+    test -s "$restrictions" && test ! -L "$restrictions" &&
+        test ! -e /data/system/users/0/package-restrictions-backup.xml &&
+        stat -c '%i:%s:%y' "$restrictions"
+}
+
+disable_store() {
+    before="$(restriction_stamp)" || fail "Android package settings are busy. Retry debloat."
+    pm disable-user --user 0 com.mumu.store >/dev/null
+    test "$(store_user_state)" = 3 || fail "could not verify MuMu Store is disabled"
+    # The in-memory flag changes before PackageManager writes it. A cold
+    # shutdown in this window silently re-enables the Store on the next boot.
+    attempts=0
+    while test "$attempts" -lt 20; do
+        if after="$(restriction_stamp)" && test -n "$after" && test "$after" != "$before"; then
+            sync
+            test "$(store_user_state)" = 3 || fail "MuMu Store changed during the save"
+            return 0
+        fi
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+    fail "Android did not confirm the MuMu Store save. Keep the instance open and retry debloat."
+}
+
+restrict_promotions() {
+    STORE_STATUS=unchanged
+    USAGE_STATUS=unchanged
+    # MuMu omits its Store from 'pm list packages', even while serving
+    # widgets. Ask the package manager directly and require a factory path.
+    case "$store_path" in
+        package:/system/priv-app/com.mumu.store_overseas/com.mumu.store_overseas.apk|\
+        package:/system/priv-app/com.mumu.store/com.mumu.store.apk)
+            case "$(store_user_state)" in
+                0|1)
+                    disable_store
+                    STORE_STATUS=disabled ;;
+                2|3|4) STORE_STATUS=disabled ;;
+                *) fail "could not determine the MuMu Store state for user 0" ;;
+            esac
+            ;;
+    esac
+    case "$launcher" in
+        package:/system/priv-app/app.lawnchair_overseas/app.lawnchair_overseas.apk|\
+        package:/system/priv-app/app.lawnchair/app.lawnchair.apk)
+            usage="$(cmd appops get --user 0 app.lawnchair GET_USAGE_STATS)"
+            case "$usage" in
+                'GET_USAGE_STATS: ignore'*) USAGE_STATUS=restricted ;;
+                'No operations.
+Default mode: default'|'GET_USAGE_STATS: default'*|'GET_USAGE_STATS: allow'*)
+                    cmd appops set --user 0 app.lawnchair GET_USAGE_STATS ignore
+                    # MuMu can power off before Android's deferred write.
+                    cmd appops write-settings >/dev/null
+                    usage="$(cmd appops get --user 0 app.lawnchair GET_USAGE_STATS)"
+                    case "$usage" in
+                        'GET_USAGE_STATS: ignore'*) USAGE_STATUS=restricted ;;
+                        *) fail "could not verify the MuMu launcher usage restriction" ;;
+                    esac
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+apply_privacy() {
+    ensure_recovery_dir
+    exec 9<"$RECOVERY"
+    flock -n 0 <&9 || fail "another privacy operation is running"
+    original="$RECOVERY/hosts.before"
+    test ! -L "$original" || fail "linked hosts backup"
+    if test -e "$original"; then
+        test -f "$original" && test "$(stat -c '%u:%h' "$original")" = "$(id -u):1" &&
+            stock_hosts "$original" || fail "unsafe hosts backup"
+    fi
+    TEMP_HOSTS=''
+    trap 'if test -n "$TEMP_HOSTS"; then rm -f "$TEMP_HOSTS"; fi' EXIT
+    trap 'exit 1' HUP INT TERM
+    store_path="$(package_path com.mumu.store)"
+    launcher="$(package_path app.lawnchair)"
+    filter_hosts
+    restrict_promotions
+    echo "PRIVACY_OK hosts=$HOSTS_STATUS store=$STORE_STATUS usage=$USAGE_STATUS"
+}
+
 case "$MODE" in
+    privacy)
+        test "$(id -u)" = 0 && test "$(id -Z)" = u:r:magisk:s0 &&
+            test "$(/sbin/magisk -V)" = 31000 || fail "Kitsune authorization is required"
+        case "$(getprop ro.build.version.sdk)" in 31|32) ;; *) fail "Android 12 is required" ;; esac
+        HOSTS=/system/etc/hosts
+        apply_privacy
+        ;;
     vendor-hash)
         print_vendor_clients
         ;;
@@ -403,5 +568,5 @@ case "$MODE" in
         validate_vendor_hash
         remove_vendor_clients_private
         ;;
-    *) fail "mode must be vendor-hash, system-gate, prepare, init-only, namespace-probe, or all" ;;
+    *) fail "mode must be vendor-hash, system-gate, prepare, init-only, namespace-probe, all, or privacy" ;;
 esac

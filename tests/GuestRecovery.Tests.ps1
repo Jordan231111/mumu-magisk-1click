@@ -115,6 +115,10 @@ echo 'Guest recovery tests passed (9 scenarios).'
     [IO.File]::WriteAllText($testScript, ($source.Substring(0, $dispatch) + $fixture).Replace("`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
     & $bashPath --noprofile --norc ($testScript.Replace('\', '/')) ($testRoot.Replace('\', '/'))
     if ($LASTEXITCODE -ne 0) { throw "Guest recovery tests failed with exit code $LASTEXITCODE." }
+    $privacy = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Privacy.Tests.sh'))
+    [IO.File]::WriteAllText($testScript, ($source.Substring(0, $dispatch) + $privacy).Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+    & $bashPath --noprofile --norc ($testScript.Replace('\', '/')) ($testRoot.Replace('\', '/'))
+    if ($LASTEXITCODE -ne 0) { throw "Guest privacy tests failed with exit code $LASTEXITCODE." }
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)
     $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'

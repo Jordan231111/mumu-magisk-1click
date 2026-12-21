@@ -4,6 +4,7 @@ param(
     [ValidateRange(1, 5)][int]$Boots = 3,
     [switch]$KitsuneInstall,
     [switch]$DownloadInstall,
+    [switch]$RepeatPrivacy,
     [switch]$TestConfiguration,
     [string]$ReportPath
 )
@@ -20,7 +21,7 @@ if ($parseErrors.Count -gt 0) { throw 'Kitsune.ps1 has parse errors.' }
 } | ForEach-Object { $_.Extent.Text }) -join "`n")))
 
 Assert-Administrator
-if ($DownloadInstall) { $KitsuneInstall = $true }
+if ($DownloadInstall -or $RepeatPrivacy) { $KitsuneInstall = $true }
 $discovery = @(
     '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', (Join-Path $repoRoot 'scripts\MuMuConfig.ps1'),
     '-Action', 'FindInstall', '--edition', $Edition, '--json'
@@ -61,6 +62,48 @@ function Get-TestIdentity {
         throw "Cannot prove ownership of index $index. Refusing further actions including deletion."
     }
     return $identity
+}
+
+function Get-PrivateDnsState {
+    $result = Invoke-ManagerShell $context 'settings get global private_dns_mode; settings get global private_dns_specifier'
+    if ($result.ErrorText -or $result.Output.Count -ne 2 -or $result.Output[0] -notin @('null','off','opportunistic','hostname')) {
+        throw 'Could not read the Android DNS settings.'
+    }
+    return $result.Text
+}
+
+function Test-PrivacyState {
+    [void](Get-TestIdentity)
+    if ((Get-PrivateDnsState) -cne $originalDns) { throw 'The installer changed Android Private DNS.' }
+    $hostsFile = (Invoke-ManagerShell $context 'cat /system/etc/hosts').Output
+    if ($hostsFile -match '(?i)google|doubleclick|unityads|applovin|appsflyer') {
+        throw 'The installer added an unrelated game ad or analytics rule.'
+    }
+    foreach ($domain in 'report-api.mumuplayer.com','store-api.mumuglobal.com') {
+        if (@($hostsFile -ceq "0.0.0.0 $domain").Count -ne 1) { throw "Missing or repeated local rule for $domain." }
+        $ping = Invoke-ManagerShell $context "ping -c 1 -W 1 $domain 2>&1" -AllowFailure -TimeoutSeconds 5
+        if ($ping.TimedOut -or $ping.Text -cnotmatch '^PING .*\((0\.0\.0\.0|127\.0\.0\.1)\)') {
+            throw "Expected a local address for $domain. Got $($ping.Text) $($ping.ErrorText)"
+        }
+    }
+    if (-not ($hostsFile -match '^127\.0\.0\.1\s+localhost')) { throw 'Lost localhost entry.' }
+    $launcher = (Invoke-ManagerShell $context 'pm path --user 0 app.lawnchair' -AllowFailure).Text
+    if ($launcher -match '^package:/system/priv-app/app\.lawnchair') {
+        $op = Invoke-ManagerShell $context 'cmd appops get --user 0 app.lawnchair GET_USAGE_STATS'
+        if ($op.Text -notmatch '^GET_USAGE_STATS: ignore') { throw "Launcher usage restriction missing. $($op.Text)" }
+        $homeApp = Invoke-ManagerShell $context 'cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME'
+        if ($homeApp.Text -notmatch 'app\.lawnchair/') { throw "Missing home app. $($homeApp.Text)" }
+    }
+    $store = (Invoke-ManagerShell $context 'dumpsys package com.mumu.store').Text
+    $factory = $store -match 'codePath=/system/priv-app/com\.mumu\.store(?:_overseas)?\s'
+    if ($factory -and $store -notmatch 'User 0: [^\r\n]*installed=true [^\r\n]*enabled=[234]\b') {
+        throw 'Factory MuMu Store was not disabled for Android user 0.'
+    }
+    $result = Invoke-ManagerShell $context 'sha256sum /system/etc/hosts'
+    if ($result.ErrorText -or $result.Text -cnotmatch '\A([0-9a-f]{64})\s+/system/etc/hosts\z') {
+        throw "Unexpected guest privacy state: $($result.Text) $($result.ErrorText)"
+    }
+    return [ordered]@{ dns_unchanged=$true; hosts_hash=$Matches[1]; store_disabled=$factory }
 }
 $timerTotal = [Diagnostics.Stopwatch]::StartNew()
 $report = [ordered]@{
@@ -214,22 +257,62 @@ try {
     }
     if ($KitsuneInstall) {
         [void](Get-TestIdentity)
+        $originalDns = Get-PrivateDnsState
         if ($TestConfiguration -and (Resolve-TargetInstance -Context $context) -ne $context.Instance) { throw 'Auto-selection did not choose our running test instance.' }
         # Pin the checked selection across interactive confirmations, even if
         # another guest starts while the user is responding to a dialog.
-        $watch = [Diagnostics.Stopwatch]::StartNew()
+        # Keep Windows campaign filtering off the real shared profile. The
+        # fixture lives under the owned guest and is removed with it.
+        $profileRoot = Join-Path $instancePath $testName
+        $fixture = Join-Path $profileRoot "Netease\$prefix\data\startupImage\imageManager.json"
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($fixture))
+        $beforeCampaign = '{"info":[{"campaignId":"test","display":true,"other":123}]}'
+        [IO.File]::WriteAllText($fixture,$beforeCampaign)
         $targetArgs = @('--install-root', $context.Install.install_root, '--edition', $Edition, '--instance', $context.Instance, '--boots', $Boots)
-        if ($DownloadInstall) {
-            $report.launcher = 'GetKitsune.cmd'
-            & (Join-Path $repoRoot 'GetKitsune.cmd') @targetArgs
-        } else {
-            $report.launcher = 'Kitsune.bat install'
-            & (Join-Path $repoRoot 'Kitsune.bat') install @targetArgs
+        $savedAppData = $env:APPDATA
+        try {
+            $env:APPDATA = $profileRoot
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            if ($DownloadInstall) {
+                $report.launcher = 'GetKitsune.cmd'
+                & (Join-Path $repoRoot 'GetKitsune.cmd') @targetArgs
+            } else {
+                $report.launcher = 'Kitsune.bat install'
+                & (Join-Path $repoRoot 'Kitsune.bat') install @targetArgs
+            }
+            $code = $LASTEXITCODE
+            $report.install_seconds = [math]::Round($watch.Elapsed.TotalSeconds, 3)
+            $report.install_exit = $code
+            if ($code -ne 0) { throw "$($report.launcher) failed on disposable instance $index with exit $code." }
+            $campaign = ([IO.File]::ReadAllText($fixture) | ConvertFrom-Json).info[0]
+            if ($campaign.display -ne $false -or $campaign.other -ne 123 -or -not [IO.FileInfo]::new($fixture).IsReadOnly -or
+                [IO.File]::ReadAllText("$fixture.bak") -cne $beforeCampaign) { throw 'Desktop campaign fixture was not protected.' }
+            $report.privacy = Test-PrivacyState
+            [void](Invoke-ColdBoot $context)
+            Assert-Android12Guest $context
+            $afterBoot = Test-PrivacyState
+            if (($afterBoot | ConvertTo-Json -Compress) -cne ($report.privacy | ConvertTo-Json -Compress)) {
+                throw 'Privacy settings did not survive an additional cold boot.'
+            }
+            $report.privacy_survived_boot = $true
+            Write-Step 'Verified ad and privacy settings after another cold boot'
+            if ($RepeatPrivacy) {
+                [void](Get-TestIdentity)
+                & (Join-Path $repoRoot 'Kitsune.bat') debloat @targetArgs
+                if ($LASTEXITCODE -ne 0) { throw 'Repeat privacy action failed.' }
+                $repeated = Test-PrivacyState
+                if (($repeated | ConvertTo-Json -Compress) -cne ($report.privacy | ConvertTo-Json -Compress)) {
+                    throw 'A second privacy run changed the protected state.'
+                }
+                $report.privacy_repeat = $true
+            }
+        } finally {
+            $env:APPDATA = $savedAppData
+            [void](Get-TestIdentity)
+            if ([IO.File]::Exists($fixture) -and -not ([IO.File]::GetAttributes($fixture) -band [IO.FileAttributes]::ReparsePoint)) {
+                [IO.FileInfo]::new($fixture).IsReadOnly = $false
+            }
         }
-        $code = $LASTEXITCODE
-        $report.install_seconds = [math]::Round($watch.Elapsed.TotalSeconds, 3)
-        $report.install_exit = $code
-        if ($code -ne 0) { throw "$($report.launcher) failed on disposable instance $index with exit $code." }
     }
 } finally {
     if ($ownedCreation -and (Test-Path -LiteralPath $instancePath -PathType Container)) {
