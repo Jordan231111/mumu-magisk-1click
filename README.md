@@ -58,9 +58,11 @@ Kitsune.bat install
 
 Already installed Kitsune with this tool? Open your instance and add `debloat` before the final quote in Option A. With the ZIP, run `.\Kitsune.bat debloat`.
 
-The installer verifies root, disables the bundled MuMu Store where supported and limits the launcher's access to app usage history. It blocks six MuMu domains in Android unless you have a custom hosts file. MuMu search and recommendations may stop working. Google Play stays enabled.
+The installer verifies root, disables the supported MuMu Store and unused factory accelerator, and limits launcher access to app usage history. It blocks six MuMu domains in Android unless you have a custom hosts file. MuMu search and recommendations may stop working. Google Play stays enabled.
 
 It also switches off cached startup ads for this MuMu edition on Windows. It backs up the shared ad cache and marks it read-only when changed. Some MuMu ads and tracking may remain.
+
+To hide the trial button on later launches, close the player and run `.\GetKitsune.cmd play`. Use `manager` for Multi-Instance Manager. Normal MuMu shortcuts keep the original layout.
 
 </details>
 

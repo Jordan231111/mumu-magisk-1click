@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 rem The internet-facing step finishes before Kitsune.bat can request elevation.
 rem Pin raw Git bytes, including LF endings, to a single reviewed runtime commit.
-set "MUMU_REVISION=5add1d1adc8561887eec2cde0710eae98ab1378e"
+set "MUMU_REVISION=d927a31b5f44d2392379a33a04d015441d6af1fa"
 set "MUMU_SOURCE=https://raw.githubusercontent.com/Jordan231111/mumu-magisk-1click/%MUMU_REVISION%/"
 if not defined LOCALAPPDATA (
     echo Cannot find your Local AppData folder. Use the extracted ZIP instead. 1>&2
@@ -10,21 +10,26 @@ if not defined LOCALAPPDATA (
 )
 set "MUMU_HOME=%LOCALAPPDATA%\MuMu-Magisk-1Click"
 set "MUMU_PACKAGE=%MUMU_HOME%\%MUMU_REVISION%"
+set "MUMU_WINDOW_ONLY="
+for %%A in (play manager) do if /i "%~1"=="%%A" set "MUMU_WINDOW_ONLY=1"
+if defined MUMU_WINDOW_ONLY if not exist "%MUMU_PACKAGE%\" set "MUMU_PACKAGE=%MUMU_PACKAGE%-ui"
 set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules"
 
 echo Checking the MuMu Android 12 Kitsune installer...
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy RemoteSigned -Command ^
  "$ErrorActionPreference='Stop'; try {" ^
  "$files=[ordered]@{" ^
- "  'Kitsune.bat'='482C6D3F555FB322D5910F394B75C336C1C0009454DDAFB9DC42EAAD6581F547';" ^
- "  'scripts/Kitsune.ps1'='AA2A8E3653B437CC585D4CF2002E35F00600D8AA570A96636628B8AD13F609E2';" ^
- "  'scripts/MuMuConfig.ps1'='84BA11AF1C1A6DBF8FE4D2AA3FB270C92DD60C29DBB37FD135AA00A5EEA9D3A2';" ^
- "  'scripts/mumu-guest-sanitize.sh'='EC4C663B3600F39CE7926688F73E1D32ED152232C4C3C514DB8B853DD390D3B4';" ^
+ "  'Kitsune.bat'='26145F6D98DF12F8CD54E06A6D0A50A274CC7095A0E9B060F8F1CEA11B36BB37';" ^
+ "  'scripts/Kitsune.ps1'='E9304E97FECEA34DEF0BC21D2E57A8A15F47EE120A526C472CE452A6085DE89A';" ^
+ "  'scripts/MuMuConfig.ps1'='246CE71396C8076EFF8E0C7856619D16DFF16A9D8FF70F76B26E3DE92B04ED28';" ^
+ "  'scripts/mumu-guest-sanitize.sh'='BEB135ECA17B661600D2530A5618FAB90C085F87B167DEC3AF9EEF340F2B6F96';" ^
+ "  'scripts/mumu-titlebar.qss'='7948AEF16C33015F8F710A4B802EB53F0767B4D1EB196E20FF65310CCE1B5B21';" ^
  "  'Tools/app-release.apk'='FAC319D2DE262FCFFF1684E13E1A5C61C486D2A773A7A8FFCFDBFE6F763A7FD4';" ^
  "};" ^
+ "if($env:MUMU_WINDOW_ONLY){ $files.Remove('Tools/app-release.apk'); $files.Remove('scripts/mumu-guest-sanitize.sh') };" ^
  "function Check-Path($path) { if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw ('Unexpected link: '+$path) } };" ^
  "function Test-Package($dir) {" ^
- "  foreach($folder in @($dir,($dir+'\scripts'),($dir+'\Tools'))){ Check-Path $folder };" ^
+ "  Check-Path $dir; Check-Path ($dir+'\scripts'); if(!$env:MUMU_WINDOW_ONLY){ Check-Path ($dir+'\Tools') };" ^
  "  foreach($name in $files.Keys){" ^
  "    $path=[IO.Path]::Combine($dir,$name); Check-Path $path;" ^
  "    if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $files[$name]){ throw ('SHA-256 mismatch: '+$name) }" ^
@@ -39,7 +44,7 @@ echo Checking the MuMu Android 12 Kitsune installer...
  "$stage=[IO.Path]::Combine($homeDir,[guid]::NewGuid().ToString('N'));" ^
  "[void][IO.Directory]::CreateDirectory($stage);" ^
  "try {" ^
- "  Write-Host 'Downloading the five required files (about 13 MB)...';" ^
+ "  if($env:MUMU_WINDOW_ONLY){ Write-Host 'Downloading the MuMu launcher...' }else{ Write-Host 'Downloading the installer files (about 13 MB)...' };" ^
  "  $url=$env:MUMU_SOURCE+'{'+($files.Keys -join ',')+'}';" ^
  "  Push-Location -LiteralPath $stage;" ^
  "  try {" ^
@@ -59,5 +64,5 @@ if not "%errorlevel%"=="0" exit /b 1
 
 rem Transfer control without CALL so cmd does not expand the arguments twice.
 set "MUMU_ACTION=install"
-for %%A in (install prepare finalize qualify debloat) do if /i "%~1"=="%%A" set "MUMU_ACTION="
+for %%A in (install prepare finalize qualify debloat play manager) do if /i "%~1"=="%%A" set "MUMU_ACTION="
 "%MUMU_PACKAGE%\Kitsune.bat" %MUMU_ACTION% %*

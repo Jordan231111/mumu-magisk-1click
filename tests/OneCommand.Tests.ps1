@@ -70,7 +70,7 @@ try {
     if ($bootstrap -match 'https?://') { throw 'Fixture must stay offline.' }
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        foreach ($file in 'Kitsune.bat','scripts/Kitsune.ps1','scripts/MuMuConfig.ps1','scripts/mumu-guest-sanitize.sh','Tools/app-release.apk') {
+        foreach ($file in 'Kitsune.bat','scripts/Kitsune.ps1','scripts/MuMuConfig.ps1','scripts/mumu-guest-sanitize.sh','scripts/mumu-titlebar.qss','Tools/app-release.apk') {
             $path = Join-Path $repoRoot $file
             if ($file.EndsWith('.apk')) { $bytes = [IO.File]::ReadAllBytes($path) }
             else { $bytes = [Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($path).Replace("`r`n","`n")) }
@@ -96,11 +96,28 @@ try {
     $null = [IO.Directory]::CreateDirectory($runRoot)
     $result = Invoke-Recipe $first $runRoot $cacheRoot
     if ($result.ExitCode -ne 0 -or $result.Text -notmatch 'TEST_KITSUNE install\s*$' -or
-        @(Get-ChildItem -LiteralPath $cache -File -Recurse).Count -ne 5) { throw "Fresh Kitsune recipe failed. $($result.Text)" }
+        @(Get-ChildItem -LiteralPath $cache -File -Recurse).Count -ne 6) { throw "Fresh Kitsune recipe failed. $($result.Text)" }
     $assertions++
 
     # No network or bundle download is possible from here.
     [IO.File]::Delete("$localSource\Tools\app-release.apk")
+    [IO.File]::Delete("$localSource\scripts\mumu-guest-sanitize.sh")
+    # A fresh UI launch downloads only the signed-off launcher files and QSS.
+    $uiRoot = Join-Path $testRoot 'ui only'
+    $uiCache = "$uiRoot\MuMu-Magisk-1Click\$rev-ui"
+    $result = Invoke-Recipe ($first.TrimEnd('"') + ' play --instance 2"') $runRoot $uiRoot
+    if ($result.ExitCode -ne 0 -or $result.Text -notmatch 'TEST_KITSUNE play --instance 2' -or
+        @(Get-ChildItem -LiteralPath $uiCache -File -Recurse).Count -ne 4 -or
+        -not [IO.File]::Exists("$uiCache\scripts\mumu-titlebar.qss") -or
+        [IO.File]::Exists("$uiCache\Tools\app-release.apk")) { throw "Standalone launch fetched root assets or changed actions. $($result.Text)" }
+    $assertions++
+    [IO.File]::WriteAllText("$uiCache\scripts\mumu-titlebar.qss",'modified')
+    $result = Invoke-Recipe ($first.TrimEnd('"') + ' manager"') $runRoot $uiRoot
+    if ($result.ExitCode -eq 0 -or $result.Text -match 'TEST_KITSUNE' -or $result.Text -notmatch 'SHA-256 mismatch') {
+        throw "A changed UI style was launched. $($result.Text)"
+    }
+    $assertions++
+    [IO.File]::WriteAllText("$localSource\scripts\mumu-guest-sanitize.sh",'fixture scripts/mumu-guest-sanitize.sh')
     $result = Invoke-Recipe ($first.TrimEnd('"') + ' --instance 2 --edition chinese"') $runRoot $cacheRoot
     if ($result.ExitCode -ne 0 -or $result.Text -notmatch 'TEST_KITSUNE install --instance 2 --edition chinese') {
         throw "Cached launch or target selection failed. $($result.Text)"
@@ -109,11 +126,11 @@ try {
     $result = Invoke-Recipe ($first.TrimEnd('"') + ' finalize --instance 2"') $runRoot $cacheRoot
     if ($result.ExitCode -ne 7 -or $result.Text -notmatch 'TEST_KITSUNE finalize --instance 2') { throw "Resume lost arguments or status. $($result.Text)" }
     $assertions++
-    foreach ($action in 'debloat --instance 2','--no-debloat') {
+    foreach ($action in 'debloat --instance 2','--no-debloat','play --instance 2','manager --edition global') {
         $result = Invoke-Recipe ($first.TrimEnd('"') + ' ' + $action + '"') $runRoot $cacheRoot
         $expected = if ($action -eq '--no-debloat') { 'install --no-debloat' } else { $action }
         if ($result.ExitCode -ne 0 -or -not $result.Text.Contains("TEST_KITSUNE $expected")) {
-            throw "Privacy action lost during launch. $($result.Text)"
+            throw "Action lost during launch. $($result.Text)"
         }
         $assertions++
     }
