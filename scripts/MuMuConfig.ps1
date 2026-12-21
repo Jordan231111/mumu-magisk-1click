@@ -936,6 +936,64 @@ function Patch-StartupCampaigns {
     [pscustomobject]@{ changes=$changes; missing_paths=@() }
 }
 
+function Patch-ProgramAds {
+    param($Json, [switch]$CheckOnly)
+    $changes = @()
+    $entry = $Json.PSObject.Properties['advertisement']
+    if ($entry -and $entry.Name -ceq 'advertisement' -and $null -ne $entry.Value) {
+        $ad = $entry.Value
+        if ($ad -isnot [pscustomobject] -or $ad.id -isnot [string] -or -not $ad.id.Trim() -or
+            (-not $ad.PSObject.Properties['bannerImage'] -and -not $ad.PSObject.Properties['displayType'])) {
+            throw 'Unrecognized MuMu desktop advertisement. Preserving the notification cache.'
+        }
+        if (-not $CheckOnly) {
+            # MuMu also stores software update notices in this file. Keep
+            # the rest of the object and leave the cache writable.
+            $Json.PSObject.Properties.Remove('advertisement')
+            $changes = @('advertisement')
+        }
+    }
+    [pscustomobject]@{ changes=$changes; missing_paths=@() }
+}
+
+function Clear-MuMuDesktopAd {
+    param([ValidateSet('global','chinese')][string]$Edition)
+    $userRoot = Get-UserDataRoot
+    if (-not $userRoot) { return $false }
+    $path = [IO.Path]::Combine((Assert-LocalPath $userRoot),$script:Editions[$Edition].UserConfigFolder,'data\ProgramAds\programAds.json')
+    $cache = Invoke-JsonPatchFile $path ${function:Patch-ProgramAds}
+    return $cache.changed
+}
+
+function Patch-MarketingGuide {
+    param($Json,[switch]$CheckOnly)
+    $changes = @()
+    $main = $Json.nxmain
+    if ($main -isnot [pscustomobject]) { throw 'Missing MuMu manager settings.' }
+    # Global records dismissal of the one-time promotional guide as the
+    # string "true". Membership and trial eligibility are separate.
+    $key = 'membership_marketing_shown_overseas'
+    $current = $main.PSObject.Properties[$key]
+    if ($current -and ($current.Name -cne $key -or $current.Value -isnot [string] -or
+        $current.Value -cnotin @('true','false',''))) { throw 'Unrecognized marketing guide preference.' }
+    if (-not $CheckOnly -and (-not $current -or $current.Value -cne 'true')) {
+        if ($current) { $current.Value = 'true' }
+        else { Add-Member -InputObject $main -NotePropertyName $key -NotePropertyValue 'true' }
+        $changes = @($key)
+    }
+    [pscustomobject]@{ changes=$changes; missing_paths=@() }
+}
+
+function Set-MuMuMarketingGuide {
+    param([ValidateSet('global','chinese')][string]$Edition)
+    if ($Edition -ne 'global') { return $false }
+    $userRoot = Get-UserDataRoot
+    if (-not $userRoot) { return $false }
+    $path = [IO.Path]::Combine((Assert-LocalPath $userRoot),$script:Editions[$Edition].UserConfigFolder,'configs\nx_main.json')
+    $result = Invoke-JsonPatchFile $path ${function:Patch-MarketingGuide}
+    return $result.changed
+}
+
 function Set-MuMuStartupPrivacy {
     param([ValidateSet('global','chinese')][string]$Edition)
     $userRoot = Get-UserDataRoot

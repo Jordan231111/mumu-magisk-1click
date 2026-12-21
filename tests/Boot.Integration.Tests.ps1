@@ -99,11 +99,21 @@ function Test-PrivacyState {
     if ($factory -and $store -notmatch 'User 0: [^\r\n]*installed=true [^\r\n]*enabled=[234]\b') {
         throw 'Factory MuMu Store was not disabled for Android user 0.'
     }
+    $acc = (Invoke-ManagerShell $context 'dumpsys package com.mumu.acc').Text
+    $hasAccelerator = $acc -match 'codePath=/system/priv-app/com\.mumu\.acc(?:_overseas)?\s'
+    if ($hasAccelerator -and $acc -notmatch 'User 0: [^\r\n]*installed=true [^\r\n]*enabled=[234]\b') {
+        throw 'Unused factory accelerator was not disabled on the fresh guest.'
+    }
+    $processes = (Invoke-ManagerShell $context 'ps -A -o NAME').Output
+    if ($processes -cnotcontains 'system_server' -or ($factory -and $processes -match '^com\.mumu\.store(:|$)') -or
+        ($hasAccelerator -and $processes -match '^com\.mumu\.acc(:|$)')) {
+        throw 'Could not verify that disabled MuMu services stopped.'
+    }
     $result = Invoke-ManagerShell $context 'sha256sum /system/etc/hosts'
     if ($result.ErrorText -or $result.Text -cnotmatch '\A([0-9a-f]{64})\s+/system/etc/hosts\z') {
         throw "Unexpected guest privacy state: $($result.Text) $($result.ErrorText)"
     }
-    return [ordered]@{ dns_unchanged=$true; hosts_hash=$Matches[1]; store_disabled=$factory }
+    return [ordered]@{ dns_unchanged=$true; hosts_hash=$Matches[1]; store_disabled=$factory; accelerator_disabled=$hasAccelerator }
 }
 $timerTotal = [Diagnostics.Stopwatch]::StartNew()
 $report = [ordered]@{
@@ -284,9 +294,28 @@ try {
             $report.install_seconds = [math]::Round($watch.Elapsed.TotalSeconds, 3)
             $report.install_exit = $code
             if ($code -ne 0) { throw "$($report.launcher) failed on disposable instance $index with exit $code." }
-            $campaign = ([IO.File]::ReadAllText($fixture) | ConvertFrom-Json).info[0]
-            if ($campaign.display -ne $false -or $campaign.other -ne 123 -or -not [IO.FileInfo]::new($fixture).IsReadOnly -or
-                [IO.File]::ReadAllText("$fixture.bak") -cne $beforeCampaign) { throw 'Desktop campaign fixture was not protected.' }
+            $qualified = Get-TestIdentity
+            $player = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$([int]$qualified.pid)" -Property ExecutablePath,CommandLine -OperationTimeoutSec 5
+            $expectedPlayer = Join-Path $context.Install.install_root 'nx_device\12.0\shell\MuMuNxDevice.exe'
+            if ([IO.File]::Exists($expectedPlayer)) {
+                if (-not $player.ExecutablePath -or [IO.Path]::GetFullPath($player.ExecutablePath) -ne $expectedPlayer -or
+                    $player.CommandLine -notmatch '(?:^|\s)-stylesheet\s+.+\.qss"?(?:\s|$)') {
+                    throw 'The final boot did not launch the expected player with its title bar stylesheet.'
+                }
+                $report.styled_title_bar = $true
+            }
+            # A direct player launch can refresh the disposable profile with
+            # real campaigns before the patch. Compare all fields to the file
+            # actually backed up and require every enabled campaign to change.
+            $previous = [IO.File]::ReadAllText("$fixture.bak") | ConvertFrom-Json
+            $campaigns = [IO.File]::ReadAllText($fixture) | ConvertFrom-Json
+            if (-not $previous.info.Count -or -not @($previous.info | Where-Object { $_.display -eq $true }).Count -or
+                -not [IO.FileInfo]::new($fixture).IsReadOnly) { throw 'Missing or invalid original startup campaign data.' }
+            foreach ($item in $previous.info) { $item.display = $false }
+            if (($previous | ConvertTo-Json -Compress -Depth 50) -cne ($campaigns | ConvertTo-Json -Compress -Depth 50)) {
+                throw 'The Windows ad cache did not match its backup with just the display flags turned off.'
+            }
+            $report.campaigns_checked = $previous.info.Count
             $report.privacy = Test-PrivacyState
             [void](Invoke-ColdBoot $context)
             Assert-Android12Guest $context

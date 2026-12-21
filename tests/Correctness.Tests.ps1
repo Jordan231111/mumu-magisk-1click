@@ -115,6 +115,40 @@ try {
         Assert-True ((Set-MuMuStartupPrivacy global) -eq 'unchanged' -and [IO.FileInfo]::new($cache).IsReadOnly -and
             [IO.File]::ReadAllText("$cache.bak") -ceq $original -and [IO.File]::ReadAllText($other) -ceq $original -and
             -not [IO.FileInfo]::new($other).IsReadOnly) 'Repeat modified the backup or affected the other edition.'
+
+        $messages = Join-Path $script:Options.UserDataRoot 'MuMuPlayerGlobal\data\ProgramAds\programAds.json'
+        Assert-True (-not (Clear-MuMuDesktopAd global) -and -not [IO.File]::Exists($messages)) 'A missing notification cache was created.'
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($messages))
+        $combined = '{"advertisement":{"id":"campaign","bannerImage":"promo"},"updates":{"id":"update","title":"Keep"},"displayedAdList":["previous"],"other":true}'
+        [IO.File]::WriteAllText($messages,$combined)
+        Assert-True (Clear-MuMuDesktopAd global) 'The cached Windows advertisement was not cleared.'
+        $saved = Read-JsonFile $messages
+        Assert-True (-not $saved.PSObject.Properties['advertisement'] -and $saved.updates.title -ceq 'Keep' -and
+            $saved.displayedAdList[0] -ceq 'previous' -and $saved.other -and -not [IO.FileInfo]::new($messages).IsReadOnly) 'An update or unrelated notification field was lost or frozen.'
+        Assert-True (-not (Clear-MuMuDesktopAd global) -and [IO.File]::ReadAllText("$messages.bak") -ceq $combined) 'Repeat changed the original notification backup.'
+        $unknown = '{"advertisement":{"other":true},"updates":{"id":"update"}}'
+        [IO.File]::WriteAllText($messages,$unknown)
+        $blocked = $false
+        try { [void](Clear-MuMuDesktopAd global) } catch { $blocked = $true }
+        Assert-True ($blocked -and [IO.File]::ReadAllText($messages) -ceq $unknown) 'Unrecognized notification format was overwritten.'
+
+        $globalMain = Join-Path $script:Options.UserDataRoot 'MuMuPlayerGlobal\configs\nx_main.json'
+        $chineseMain = Join-Path $script:Options.UserDataRoot 'MuMuPlayer\configs\nx_main.json'
+        $initial = '{"nxmain":{"setting":{"apk_association":"1"},"theme":"1","member_status":{"other":true}}}'
+        foreach ($path in $globalMain,$chineseMain) {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+            [IO.File]::WriteAllText($path,$initial)
+        }
+        Assert-True ((Set-MuMuMarketingGuide global) -and -not (Set-MuMuMarketingGuide chinese)) 'Unexpected marketing guide target.'
+        $main = (Read-JsonFile $globalMain).nxmain
+        Assert-True ($main.membership_marketing_shown_overseas -is [string] -and $main.membership_marketing_shown_overseas -ceq 'true' -and
+            $main.setting.apk_association -ceq '1' -and $main.member_status.other -and $main.theme -ceq '1' -and
+            [IO.File]::ReadAllText($chineseMain) -ceq $initial) 'Updated membership, other preferences or the wrong profile.'
+        Assert-True (-not (Set-MuMuMarketingGuide global) -and [IO.File]::ReadAllText("$globalMain.bak") -ceq $initial) 'Marketing guide repeat changed the original.'
+        [IO.File]::WriteAllText($globalMain,'{"nxmain":{"membership_marketing_shown_overseas":{}}}')
+        $failed = $false
+        try { [void](Set-MuMuMarketingGuide global) } catch { $failed = $true }
+        Assert-True $failed 'An unknown marketing preference type was overwritten.'
     }
 
     & {
@@ -503,7 +537,7 @@ try {
             if ($Action -eq 'StartupPrivacy' -and $Install -eq $ctx.Install) { $script:Desktop++ }
             return 'disabled'
         }
-        $marker = 'PRIVACY_OK hosts=filtered store=disabled usage=restricted'
+        $marker = 'PRIVACY_OK hosts=filtered store=disabled accelerator=disabled usage=restricted'
         foreach ($case in 'extra','duplicate','failed','timeout','stderr','empty') {
             $script:Reply = @{ ExitCode=0; TimedOut=$false; Text=$marker; ErrorText='' }
             switch ($case) {

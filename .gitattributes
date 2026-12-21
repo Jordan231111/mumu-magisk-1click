@@ -1,4 +1,5 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.sh text eol=lf
+*.qss text eol=lf
 installer-url.txt text eol=lf

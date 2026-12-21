@@ -24,10 +24,18 @@ stat() {
     elif test "$2" = '%u:%h'; then echo "$(id -u):1"
     else command stat "$@"; fi
 }
-settings() { echo "Unexpected Android settings command: $*" >&2; exit 91; }
+settings() {
+    test "$*" = '--user 0 get secure always_on_vpn_app' || exit 91
+    cat "$work/always_on"
+}
 dumpsys() {
-    test "$3" = package && test "$4" = com.mumu.store || exit 99
-    printf '    User 0: ceDataInode=111 installed=true hidden=false enabled=%s instant=false\n' "$(cat "$work/state")"
+    case "$3 $4" in
+        'package com.mumu.store') state="$(cat "$work/state")" ;;
+        'package com.mumu.acc') state="$(cat "$work/acc-state")" ;;
+        'activity services') cat "$work/services"; return ;;
+        *) exit 99 ;;
+    esac
+    printf '    User 0: ceDataInode=111 installed=true hidden=false enabled=%s instant=false\n' "$state"
     echo '    User 10: ceDataInode=222 installed=true hidden=false enabled=0 instant=false'
 }
 
@@ -38,6 +46,10 @@ pm() {
             cat "$work/store"
             if test -e "$work/fail-store"; then return 2; fi ;;
         'path --user 0 app.lawnchair') cat "$work/launcher" ;;
+        'path --user 0 com.mumu.acc') test -e "$work/acc" && cat "$work/acc" ;;
+        'disable-user --user 0 com.mumu.acc')
+            echo "$*" >> "$work/writes"
+            echo 3 > "$work/acc-state" ;;
         'disable-user --user 0 com.mumu.store')
             echo "$*" >> "$work/writes"
             echo 3 > "$work/state" ;;
@@ -46,6 +58,8 @@ pm() {
 }
 cmd() {
     case "$*" in
+        'appops get --user 0 com.mumu.acc ACTIVATE_'*) cat "$work/permission" ;;
+        'appops get --uid --user 0 com.mumu.acc ACTIVATE_'*) cat "$work/uid-permission" ;;
         'appops get --user 0 app.lawnchair GET_USAGE_STATS') cat "$work/usage" ;;
         'appops set --user 0 app.lawnchair GET_USAGE_STATS ignore')
             echo "$*" >> "$work/writes"
@@ -62,7 +76,7 @@ check_privacy() {
 }
 
 scenario clean
-check_privacy 'hosts=filtered store=unchanged usage=restricted'
+check_privacy 'hosts=filtered store=unchanged accelerator=unchanged usage=restricted'
 cmp -s "$RECOVERY/hosts.before" "$work/original"
 # Check the complete effective set. A broad ad network or a shared publisher
 # endpoint here can break rewarded ads in unrelated games.
@@ -82,13 +96,13 @@ sort "$work/expected" | cmp -s - "$work/sorted"
 grep -Fxq '127.0.0.1 localhost' "$HOSTS"
 cp "$HOSTS" "$work/filtered"
 : > "$work/writes"
-check_privacy 'hosts=filtered store=unchanged usage=restricted'
+check_privacy 'hosts=filtered store=unchanged accelerator=unchanged usage=restricted'
 cmp -s "$work/filtered" "$HOSTS"
 test ! -s "$work/writes"
 
 echo '# local edit' >> "$HOSTS"
 cp "$HOSTS" "$work/edited"
-check_privacy 'hosts=custom store=unchanged usage=restricted'
+check_privacy 'hosts=custom store=unchanged accelerator=unchanged usage=restricted'
 cmp -s "$work/edited" "$HOSTS"
 
 scenario custom
@@ -96,7 +110,7 @@ echo '192.0.2.1 my.test' >> "$HOSTS"
 cp "$HOSTS" "$work/edited"
 echo 'package:/data/app/something/base.apk' > "$work/store"
 echo 'package:/data/app/lawnchair/base.apk' > "$work/launcher"
-check_privacy 'hosts=custom store=unchanged usage=unchanged'
+check_privacy 'hosts=custom store=unchanged accelerator=unchanged usage=unchanged'
 cmp -s "$HOSTS" "$work/edited"
 test ! -e "$RECOVERY/hosts.before"
 test ! -s "$work/writes"
@@ -105,11 +119,11 @@ scenario store
 echo initial > "$work/stamp"
 echo 'package:/system/priv-app/com.mumu.store_overseas/com.mumu.store_overseas.apk' > "$work/store"
 echo 0 > "$work/state"
-check_privacy 'hosts=filtered store=disabled usage=restricted'
+check_privacy 'hosts=filtered store=disabled accelerator=unchanged usage=restricted'
 test "$(cat "$work/stamp")" = saved
 grep -Fxq 'disable-user --user 0 com.mumu.store' "$work/writes"
 : > "$work/writes"
-check_privacy 'hosts=filtered store=disabled usage=restricted'
+check_privacy 'hosts=filtered store=disabled accelerator=unchanged usage=restricted'
 test ! -s "$work/writes"
 
 scenario delayed
@@ -118,7 +132,36 @@ echo 0 > "$work/state"
 echo initial > "$work/stamp"
 touch "$work/stalled"
 if (apply_privacy) > "$work/output" 2>&1; then exit 101; fi
-grep -q 'did not confirm the MuMu Store save' "$work/output"
+grep -q 'did not confirm the package save' "$work/output"
+
+for variant in fresh user-enabled granted uid-granted vpn active unknown; do
+    scenario "accelerator-$variant"
+    echo 'package:/system/priv-app/com.mumu.acc_overseas/com.mumu.acc_overseas.apk' > "$work/acc"
+    echo initial > "$work/stamp"
+    echo 0 > "$work/acc-state"
+    echo null > "$work/always_on"
+    printf 'No operations.\nDefault mode: ignore\n' > "$work/permission"
+    cp "$work/permission" "$work/uid-permission"
+    printf 'ACTIVITY MANAGER SERVICES (dumpsys activity services)\n  (nothing)\n' > "$work/services"
+    case "$variant" in
+        user-enabled) echo 1 > "$work/acc-state" ;;
+        granted) echo 'ACTIVATE_VPN: allow' > "$work/permission" ;;
+        uid-granted) echo 'ACTIVATE_VPN: allow' > "$work/uid-permission" ;;
+        vpn) echo com.mumu.acc > "$work/always_on" ;;
+        active) echo 'ServiceRecord com.mumu.acc/.SdkVpnService' >> "$work/services" ;;
+        unknown) echo 'unrecognized' > "$work/services" ;;
+    esac
+    if test "$variant" = fresh; then
+        check_privacy 'hosts=filtered store=unchanged accelerator=disabled usage=restricted'
+        test "$(cat "$work/acc-state")" = 3
+        : > "$work/writes"
+        check_privacy 'hosts=filtered store=unchanged accelerator=disabled usage=restricted'
+        test ! -s "$work/writes"
+    else
+        check_privacy 'hosts=filtered store=unchanged accelerator=preserved usage=restricted'
+        if grep -q 'disable-user' "$work/writes"; then exit 102; fi
+    fi
+done
 
 scenario failed-package-query
 echo 'package:/system/priv-app/com.mumu.store_overseas/com.mumu.store_overseas.apk' > "$work/store"
@@ -135,7 +178,7 @@ grep -q 'cannot query com.mumu.store' "$work/result"
 
 scenario interrupted
 cp "$HOSTS" "$RECOVERY/hosts.before"
-check_privacy 'hosts=filtered store=unchanged usage=restricted'
+check_privacy 'hosts=filtered store=unchanged accelerator=unchanged usage=restricted'
 cmp -s "$RECOVERY/hosts.before" "$work/original"
 
 scenario concurrent

@@ -421,8 +421,8 @@ package_path() {
     fi
 }
 
-store_user_state() {
-    snapshot="$(dumpsys -t 4 package com.mumu.store)" || fail "could not inspect MuMu Store"
+package_user_state() {
+    snapshot="$(dumpsys -t 4 package "$1")" || fail "could not inspect $1"
     printf '%s\n' "$snapshot" | awk '
         /^    User 0: .* installed=true / {
             for (i=1; i<=NF; i++) if ($i ~ /^enabled=[0-4]$/) print substr($i,9)
@@ -439,39 +439,79 @@ restriction_stamp() {
         stat -c '%i:%s:%y' "$restrictions"
 }
 
-disable_store() {
+unused_accelerator() {
+    # This optional service can be a user's VPN. Only the factory default,
+    # with no VPN grant or history at either app or UID level, is eligible.
+    always_on="$(settings --user 0 get secure always_on_vpn_app)" || return 1
+    test "$always_on" = null || return 1
+    for op in ACTIVATE_VPN ACTIVATE_PLATFORM_VPN; do
+        default_mode='No operations.
+Default mode: ignore'
+        app_mode="$(cmd appops get --user 0 com.mumu.acc "$op")" || return 1
+        uid_mode="$(cmd appops get --uid --user 0 com.mumu.acc "$op")" || return 1
+        test "$app_mode" = "$default_mode" && test "$uid_mode" = "$default_mode" || return 1
+    done
+    services="$(dumpsys -t 3 activity services com.mumu.acc)" || return 1
+    case "$services" in
+        *VpnService*|*isForeground=true*) return 1 ;;
+        'ACTIVITY MANAGER SERVICES '*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+disable_factory_package() {
     before="$(restriction_stamp)" || fail "Android package settings are busy. Retry debloat."
-    pm disable-user --user 0 com.mumu.store >/dev/null
-    test "$(store_user_state)" = 3 || fail "could not verify MuMu Store is disabled"
+    pm disable-user --user 0 "$1" >/dev/null
+    test "$(package_user_state "$1")" = 3 || fail "could not verify $1 is disabled"
+}
+
+wait_for_package_save() {
     # The in-memory flag changes before PackageManager writes it. A cold
-    # shutdown in this window silently re-enables the Store on the next boot.
+    # shutdown in this window can silently re-enable disabled packages.
     attempts=0
     while test "$attempts" -lt 20; do
         if after="$(restriction_stamp)" && test -n "$after" && test "$after" != "$before"; then
             sync
-            test "$(store_user_state)" = 3 || fail "MuMu Store changed during the save"
             return 0
         fi
         attempts=$((attempts + 1))
         sleep 1
     done
-    fail "Android did not confirm the MuMu Store save. Keep the instance open and retry debloat."
+    fail "Android did not confirm the package save. Keep the instance open and retry debloat."
 }
 
 restrict_promotions() {
     STORE_STATUS=unchanged
+    ACC_STATUS=unchanged
     USAGE_STATUS=unchanged
+    before=''
     # MuMu omits its Store from 'pm list packages', even while serving
     # widgets. Ask the package manager directly and require a factory path.
     case "$store_path" in
         package:/system/priv-app/com.mumu.store_overseas/com.mumu.store_overseas.apk|\
         package:/system/priv-app/com.mumu.store/com.mumu.store.apk)
-            case "$(store_user_state)" in
+            case "$(package_user_state com.mumu.store)" in
                 0|1)
-                    disable_store
+                    disable_factory_package com.mumu.store
                     STORE_STATUS=disabled ;;
                 2|3|4) STORE_STATUS=disabled ;;
                 *) fail "could not determine the MuMu Store state for user 0" ;;
+            esac
+            ;;
+    esac
+    case "$acc_path" in
+        package:/system/priv-app/com.mumu.acc_overseas/com.mumu.acc_overseas.apk|\
+        package:/system/priv-app/com.mumu.acc/com.mumu.acc.apk)
+            case "$(package_user_state com.mumu.acc)" in
+                0)
+                    if unused_accelerator; then
+                        disable_factory_package com.mumu.acc
+                        ACC_STATUS=disabled
+                    else
+                        ACC_STATUS=preserved
+                    fi ;;
+                2|3|4) ACC_STATUS=disabled ;;
+                *) ACC_STATUS=preserved ;;
             esac
             ;;
     esac
@@ -495,6 +535,15 @@ Default mode: default'|'GET_USAGE_STATS: default'*|'GET_USAGE_STATS: allow'*)
             esac
             ;;
     esac
+    # Both settings use the same primary-user database. Wait once, after
+    # the last change, while the launcher settings are already being saved.
+    if test -n "$before"; then wait_for_package_save; fi
+    if test "$STORE_STATUS" = disabled; then
+        case "$(package_user_state com.mumu.store)" in 2|3|4) ;; *) fail "MuMu Store was re-enabled" ;; esac
+    fi
+    if test "$ACC_STATUS" = disabled; then
+        case "$(package_user_state com.mumu.acc)" in 2|3|4) ;; *) fail "MuMu accelerator was re-enabled" ;; esac
+    fi
 }
 
 apply_privacy() {
@@ -511,10 +560,11 @@ apply_privacy() {
     trap 'if test -n "$TEMP_HOSTS"; then rm -f "$TEMP_HOSTS"; fi' EXIT
     trap 'exit 1' HUP INT TERM
     store_path="$(package_path com.mumu.store)"
+    acc_path="$(package_path com.mumu.acc)"
     launcher="$(package_path app.lawnchair)"
     filter_hosts
     restrict_promotions
-    echo "PRIVACY_OK hosts=$HOSTS_STATUS store=$STORE_STATUS usage=$USAGE_STATUS"
+    echo "PRIVACY_OK hosts=$HOSTS_STATUS store=$STORE_STATUS accelerator=$ACC_STATUS usage=$USAGE_STATUS"
 }
 
 case "$MODE" in

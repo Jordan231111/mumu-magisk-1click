@@ -19,9 +19,12 @@ if defined MUMU_NO_PAUSE set "PAUSE_ON_EXIT="
 if not exist "%POWERSHELL%" goto MissingPowerShell
 if not exist "%HELPER%" goto MissingFiles
 if not exist "%CONFIG_HELPER%" goto MissingFiles
+if /i "%~1"=="play" goto EnterFolder
+if /i "%~1"=="manager" goto EnterFolder
 if not exist "%GUEST_SCRIPT%" goto MissingFiles
 if not exist "%KITSUNE_APK%" goto MissingFiles
 
+:EnterFolder
 pushd "%SCRIPT_DIR%"
 if errorlevel 1 goto Finish
 set "DID_PUSHD=1"
@@ -44,7 +47,7 @@ rem The same process handles downloaded markers, the admin check and normal exec
  "$argv=@(); for($i=1;$i -le [int]$env:MUMU_ARGC;$i++){ $argv += [Environment]::GetEnvironmentVariable('MUMU_ARG_'+$i) };" ^
  "foreach($path in @($env:HELPER,$env:CONFIG_HELPER)){ if((Get-Item -LiteralPath $path -Stream Zone.Identifier -ErrorAction SilentlyContinue)){ Unblock-File -LiteralPath $path } };" ^
  "$principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent());" ^
- "if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $argv -contains '--help' -or $argv -contains '-help'){ & $env:HELPER @argv; exit $LASTEXITCODE };" ^
+ "if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $argv -contains '--help' -or $argv -contains '-help' -or $argv[0] -in @('play','manager')){ & $env:HELPER @argv; exit $LASTEXITCODE };" ^
  "$q=[char]34; $line='-NoProfile -ExecutionPolicy RemoteSigned -File'; foreach($value in (@($env:HELPER)+$argv)){ if($value.Contains($q)){throw 'Invalid quote in argument.'}; $line+=' '+$q+($value -replace '(\\+)\z','$1$1')+$q };" ^
  "$child=Start-Process -FilePath $env:POWERSHELL -Verb RunAs -WorkingDirectory $PWD.Path -ArgumentList $line -PassThru; try { $child.WaitForExit(); exit $child.ExitCode } finally { $child.Dispose() }" ^
  "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"

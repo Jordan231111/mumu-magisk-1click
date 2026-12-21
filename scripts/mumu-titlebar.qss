@@ -1,0 +1,13 @@
+#membershipMarketingEntrySection, #membershipMarketingEntryBtn {
+    min-width: 0px;
+    max-width: 0px;
+    min-height: 0px;
+    max-height: 0px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    qproperty-enabled: false;
+    qproperty-focusPolicy: NoFocus;
+    qproperty-updatesEnabled: false;
+    qproperty-visible: false;
+}

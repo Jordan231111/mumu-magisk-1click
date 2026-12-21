@@ -251,6 +251,77 @@ try {
     }
     & {
         . $definitions
+        $script:RepositoryRoot = "$testRoot\Launcher & [style]"
+        $script:TitleBarStyle = "$script:RepositoryRoot\scripts\mumu-titlebar.qss"
+        $ctx = [pscustomobject]@{
+            Install = [pscustomobject]@{ edition='global'; install_root=$testRoot; vms_path=$vms }
+            Manager = "$testRoot\nx_main\MuMuManager.exe"
+            Instance = '10'
+        }
+        $device = "$testRoot\nx_device\12.0\shell\MuMuNxDevice.exe"
+        $main = "$testRoot\nx_main\MuMuNxMain.exe"
+        foreach ($path in $device,$main,$ctx.Manager,$script:TitleBarStyle) {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        }
+        foreach ($exe in $device,$main,$ctx.Manager) { [IO.File]::WriteAllText($exe,'fixture') }
+        [IO.File]::Copy("$repoRoot\scripts\mumu-titlebar.qss",$script:TitleBarStyle)
+        $script:WindowSigner = 'MuMu'
+        $script:WindowStatus = 'Valid'
+        function Get-AuthenticodeSignature {
+            param($LiteralPath)
+            if ($LiteralPath -eq $ctx.Manager) { return @{Status='Valid'; SignerCertificate=@{Subject='MuMu'}} }
+            return @{Status=$script:WindowStatus; SignerCertificate=@{Subject=$script:WindowSigner}}
+        }
+        $launch = Get-MuMuWindowLaunch $ctx
+        Assert-True ($launch.FileName -eq $device -and -not $launch.UseShellExecute -and
+            $launch.Arguments -ceq ('-v 10 --vm MuMuPlayerGlobal-12.0-10 -stylesheet "'+$script:TitleBarStyle+'"')) 'Styled player lost the validated instance or the quoted style path.'
+        $managerLaunch = Get-MuMuWindowLaunch $ctx -ManagerWindow
+        Assert-True ($managerLaunch.FileName -eq $main -and $managerLaunch.Arguments -ceq ('-stylesheet "'+$script:TitleBarStyle+'"')) 'Manager launch unexpectedly included player actions.'
+        $script:LaunchCount = 0
+        $script:Options = @{ Action='play' }
+        function Start-MuMuWindow { $script:LaunchCount++ }
+        function Get-InstanceInfo { @{is_process_started=($script:LaunchCount -gt 0);is_android_started=($script:LaunchCount -gt 0)} }
+        function Get-ManagerRuntime { @{is_process_started=$false; is_android_started=$false} }
+        function Invoke-Manager { throw 'Unexpected manager launch.' }
+        function Stop-Instance { throw 'Play must never restart a guest.' }
+        function Assert-ManagerIdentity { if ($script:Replaced) { throw 'Guest replaced' } }
+        $script:Replaced = $true
+        $blocked = $false
+        try { [void](Start-Instance $ctx -StyleTitleBar -MaxAttempts 1) } catch { $blocked = $_.Exception.Message -eq 'Guest replaced' }
+        Assert-True ($blocked -and $script:LaunchCount -eq 0) 'A replaced guest was launched.'
+        $script:Replaced = $false
+        [void](Start-Instance $ctx -StyleTitleBar -MaxAttempts 1)
+        [void](Start-Instance $ctx -StyleTitleBar -MaxAttempts 1)
+        Assert-True ($script:LaunchCount -eq 1) 'A running guest was restarted to change the title bar.'
+        foreach ($problem in 'publisher','signature','style') {
+            $script:WindowSigner = if ($problem -eq 'publisher') { 'Other' } else { 'MuMu' }
+            $script:WindowStatus = if ($problem -eq 'signature') { 'HashMismatch' } else { 'Valid' }
+            if ($problem -eq 'style') { [IO.File]::AppendAllText($script:TitleBarStyle,'changed') }
+            $blocked = $false
+            try { [void](Get-MuMuWindowLaunch $ctx) } catch { $blocked = $true }
+            Assert-True $blocked "Invalid $problem was accepted for a styled launch."
+        }
+    }
+    & {
+        . $definitions
+        function Invoke-ColdBoot { param($Context,[switch]$StyleTitleBar) $script:BootStyles += $StyleTitleBar.IsPresent }
+        function Assert-Android12Guest { }
+        function Push-Sanitizer { }
+        function Assert-QualifiedBoot { $script:Verified++ }
+        foreach ($action in 'install','finalize','debloat','qualify') {
+            foreach ($skip in $false,$true) {
+                $script:Options = @{ Action=$action; NoDebloat=$skip; Boots=2 }
+                $script:BootStyles = @()
+                $script:Verified = 0
+                Invoke-QualificationBoots ([pscustomobject]@{Instance='10'})
+                $expected = -not $skip -and $action -ne 'qualify'
+                Assert-True ($script:Verified -eq 2 -and $script:BootStyles.Count -eq 2 -and
+                    -not $script:BootStyles[0] -and $script:BootStyles[1] -eq $expected) "Incorrect styled boot or qualification count for $action, skip=$skip."
+            }
+        }
+    }
+    & {
+        . $definitions
         $ctx = [pscustomobject]@{ Instance='' }
         $one = [pscustomobject]@{index='1';name='first';android_version='12.0';started=2;last_launch_timestamp=10;is_process_started=$true}
         $two = [pscustomobject]@{index='2';name='second';android_version='12.0';started=1;last_launch_timestamp=20;is_process_started=$true}

@@ -21,6 +21,7 @@ $script:RepositoryRoot = Split-Path -Parent $script:ScriptDirectory
 $script:ConfigHelper = Join-Path $script:ScriptDirectory 'MuMuConfig.ps1'
 $script:DefaultApk = Join-Path $script:RepositoryRoot 'Tools\app-release.apk'
 $script:DefaultGuestScript = Join-Path $script:ScriptDirectory 'mumu-guest-sanitize.sh'
+$script:TitleBarStyle = Join-Path $script:ScriptDirectory 'mumu-titlebar.qss'
 
 function Read-Arguments {
     $seen = @{}
@@ -99,6 +100,7 @@ function Read-Arguments {
     if ($script:Options.NoDebloat -and $script:Options.Action -notin @('install','finalize','help')) {
         throw '--no-debloat applies only to install or finalize.'
     }
+    if ($script:Options.Action -eq 'manager' -and $seen.instance) { throw 'The Windows manager has no instance number.' }
     switch ($script:Options.Edition) {
         'g' { $script:Options.Edition = 'global' }
         'cn' { $script:Options.Edition = 'chinese' }
@@ -115,7 +117,9 @@ function Read-Arguments {
     }
     if (-not $script:Options.ApkPath) { $script:Options.ApkPath = $script:DefaultApk }
     if (-not $script:Options.GuestScript) { $script:Options.GuestScript = $script:DefaultGuestScript }
-    if ($script:Options.Action -ne 'help' -and -not [IO.File]::Exists($script:Options.GuestScript)) { throw "Missing guest script: $($script:Options.GuestScript)" }
+    if ($script:Options.Action -notin @('help','play','manager') -and -not [IO.File]::Exists($script:Options.GuestScript)) {
+        throw "Missing guest script: $($script:Options.GuestScript)"
+    }
 }
 
 function Write-Step {
@@ -273,6 +277,12 @@ function Invoke-ConfigHelper {
             $script:Options.InstallRoot = $Root
             Find-MuMuInstall $Edition
         } elseif ($Action -eq 'StartupPrivacy') {
+            try {
+                if (Set-MuMuMarketingGuide -Edition $Install.edition) { Write-Host 'Dismissed the MuMu startup promotion guide.' }
+            } catch { Write-Warning "Could not update the MuMu promotion preference. $($_.Exception.Message)" }
+            try {
+                if (Clear-MuMuDesktopAd -Edition $Install.edition) { Write-Host 'Cleared the cached MuMu desktop promotion.' }
+            } catch { Write-Warning "Could not clear the MuMu desktop promotion. $($_.Exception.Message)" }
             Set-MuMuStartupPrivacy -Edition $Install.edition
         } elseif ($Action -eq 'RepairBasePaths') { Repair-MuMuBaseImagePaths $Install }
         else { throw "Unknown configuration action: $Action" }
@@ -287,14 +297,14 @@ function Resolve-MuMuInstall {
     return $installs[0]
 }
 
-function Get-VerifiedManagerPath {
+function Get-VerifiedMuMuPath {
     param([string]$Path,[string]$Root)
     $current = $Path
     while ($current -and $current -ne $Root) {
-        if ([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint) { throw "Manager path contains a link: $current" }
+        if ([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link in MuMu path: $current" }
         $current = [IO.Path]::GetDirectoryName($current)
     }
-    if ($current -ne $Root) { throw "Manager is outside $Root" }
+    if ($current -ne $Root) { throw "MuMu path is outside $Root" }
     return $Path
 }
 
@@ -308,7 +318,7 @@ function Resolve-MuMuManager {
         (Join-Path $resolvedRoot 'MuMuManager.exe')
     )
     foreach ($candidate in $candidates) {
-        if ([IO.File]::Exists($candidate)) { return Get-VerifiedManagerPath $candidate $resolvedRoot }
+        if ([IO.File]::Exists($candidate)) { return Get-VerifiedMuMuPath $candidate $resolvedRoot }
     }
 
     $matches = @(foreach ($engine in [IO.Directory]::GetDirectories($resolvedRoot,'nx_device')) {
@@ -320,7 +330,59 @@ function Resolve-MuMuManager {
     if ($matches.Count -ne 1) {
         throw "Could not resolve one MuMuManager.exe below $resolvedRoot (found $($matches.Count))."
     }
-    return Get-VerifiedManagerPath $matches[0].FullName $resolvedRoot
+    return Get-VerifiedMuMuPath $matches[0].FullName $resolvedRoot
+}
+
+function Get-MuMuWindowLaunch {
+    param($Context, [switch]$ManagerWindow)
+    $root = [IO.Path]::GetFullPath($Context.Install.install_root).TrimEnd('\')
+    $arguments = @()
+    if ($ManagerWindow) {
+        $relative = 'nx_main\MuMuNxMain.exe'
+    } else {
+        $item = Get-SelectedInstance $Context
+        $relative = 'nx_device\12.0\shell\MuMuNxDevice.exe'
+        $arguments = @('-v', $item.index, '--vm', $item.vm_name)
+    }
+    $exe = [IO.Path]::Combine($root,$relative)
+    if (-not [IO.File]::Exists($exe)) { throw "This layout has no $relative." }
+    [void](Get-VerifiedMuMuPath $exe $root)
+    $signature = Get-AuthenticodeSignature -LiteralPath $exe
+    $managerSignature = Get-AuthenticodeSignature -LiteralPath $Context.Manager
+    if ($signature.Status -ne 'Valid' -or $managerSignature.Status -ne 'Valid' -or
+        -not $signature.SignerCertificate.Subject -or
+        $signature.SignerCertificate.Subject -cne $managerSignature.SignerCertificate.Subject) {
+        throw 'Could not verify a common publisher for the MuMu window and MuMuManager.'
+    }
+
+    # Qt reads the stylesheet at startup. Use only the bundled local rules.
+    $style = Get-VerifiedMuMuPath $script:TitleBarStyle $script:RepositoryRoot
+    # Some Windows builds lose Unicode when passing argv to Qt. A Windows
+    # short name refers to the same file and requires no staging or renaming.
+    if ($style -cmatch '[^\x00-\x7f]') {
+        $fileSystem = New-Object -ComObject Scripting.FileSystemObject
+        $short = $fileSystem.GetFile($style).ShortPath
+        if ($short -and $short -cnotmatch '[^\x00-\x7f]') { $style = $short }
+        else { Write-Warning 'This MuMu version may ignore the title bar style in a Unicode folder.' }
+    }
+    if ((Get-FileHash -LiteralPath $style -Algorithm SHA256).Hash -ne '7948AEF16C33015F8F710A4B802EB53F0767B4D1EB196E20FF65310CCE1B5B21') {
+        throw 'Unexpected title bar stylesheet. Download a fresh copy.'
+    }
+    $arguments += @('-stylesheet', $style)
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $exe
+    $start.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)
+    $start.UseShellExecute = $false
+    $start.Arguments = @(foreach ($value in $arguments) { ConvertTo-WindowsProcessArgument $value }) -join ' '
+    return $start
+}
+
+function Start-MuMuWindow {
+    param([Diagnostics.ProcessStartInfo]$Launch)
+    $window = [Diagnostics.Process]::Start($Launch)
+    if (-not $window) { throw 'MuMu did not start.' }
+    try { Write-Step "Started $([IO.Path]::GetFileName($Launch.FileName)) with the MuMu title bar style." }
+    finally { $window.Dispose() }
 }
 
 function Invoke-Manager {
@@ -637,10 +699,14 @@ function Start-Instance {
     param(
         [Parameter(Mandatory = $true)]$Context,
         [ValidateRange(1,600)][int]$TimeoutSeconds = 120,
-        [ValidateRange(1,3)][int]$MaxAttempts = 3
+        [ValidateRange(1,3)][int]$MaxAttempts = 3,
+        [switch]$StyleTitleBar
     )
     $end = (Get-ClockMs) + $TimeoutSeconds * 1000
     $info = Get-InstanceInfo $Context -Deadline $end
+    if ($StyleTitleBar -and ($info.is_process_started -or $info.is_android_started)) {
+        Write-Step 'The player is already open. Close it and run play again to apply the title bar style.'
+    }
     if ($info.is_android_started) {
         Write-Step "Instance $($Context.Instance) is already Android-ready"
         return $info
@@ -661,8 +727,21 @@ function Start-Instance {
         }
         if (-not $running) {
             Write-Step "Launching instance $($Context.Instance) (attempt $attempt of $MaxAttempts)"
-            $launch = Invoke-Manager -Context $Context -Arguments @('control','-v',$Context.Instance,'launch') -Description 'MuMu launch' -TimeoutSeconds 45 -Deadline $end -AllowFailure -ShowOutput
-            $last = "exit=$($launch.ExitCode) $($launch.Text) $($launch.ErrorText)"
+            $window = $null
+            if ($StyleTitleBar -and $attempt -eq 1) {
+                try { $window = Get-MuMuWindowLaunch $Context }
+                catch {
+                    if ($script:Options.Action -eq 'play') { throw }
+                    Write-Warning "Title bar style unavailable. Using MuMuManager. $($_.Exception.Message)"
+                }
+            }
+            if ($window) {
+                Assert-ManagerIdentity $Context
+                Start-MuMuWindow $window
+            } else {
+                $launch = Invoke-Manager -Context $Context -Arguments @('control','-v',$Context.Instance,'launch') -Description 'MuMu launch' -TimeoutSeconds 45 -Deadline $end -AllowFailure -ShowOutput
+                $last = "exit=$($launch.ExitCode) $($launch.Text) $($launch.ErrorText)"
+            }
         } else { Write-Step "Waiting for running instance $($Context.Instance)" }
         while ((Get-ClockMs) -lt $end) {
             $info = Get-InstanceInfo $Context -Deadline $end
@@ -678,9 +757,9 @@ function Start-Instance {
 }
 
 function Invoke-ColdBoot {
-    param([Parameter(Mandatory = $true)]$Context)
+    param([Parameter(Mandatory = $true)]$Context, [switch]$StyleTitleBar)
     Stop-Instance -Context $Context
-    return Start-Instance -Context $Context
+    return Start-Instance -Context $Context -StyleTitleBar:$StyleTitleBar
 }
 
 function Invoke-ManagerShell {
@@ -1379,7 +1458,9 @@ function Invoke-QualificationBoots {
     param([Parameter(Mandatory = $true)]$Context)
 
     for ($boot = 1; $boot -le $script:Options.Boots; $boot++) {
-        [void](Invoke-ColdBoot -Context $Context)
+        $style = $boot -eq $script:Options.Boots -and -not $script:Options.NoDebloat -and
+            $script:Options.Action -in @('install','finalize','debloat')
+        [void](Invoke-ColdBoot -Context $Context -StyleTitleBar:$style)
         Assert-Android12Guest $Context
         [void](Push-Sanitizer -Context $Context)
         Assert-QualifiedBoot -Context $Context -BootNumber $boot
@@ -1399,12 +1480,12 @@ function Invoke-PrivacySetup {
         $command = 'p=' + $upload.Path + '; test ! -L "$p" && test "$(sha256sum "$p" | cut -d " " -f1)" = ' + $upload.Hash + ' && exec "$p" privacy 2>&1'
         $result = Invoke-ManagerShell $Context ('/system/bin/su -c ' + (ConvertTo-ShellSingleQuoted $command)) -TimeoutSeconds 60 -AllowFailure
         if (-not (Test-CommandSuccess $result) -or $result.ErrorText -or
-            $result.Text -cnotmatch '\APRIVACY_OK hosts=(filtered|custom) store=(disabled|unchanged) usage=(restricted|unchanged)\z') {
+            $result.Text -cnotmatch '\APRIVACY_OK hosts=(filtered|custom) store=(disabled|unchanged) accelerator=(disabled|unchanged|preserved) usage=(restricted|unchanged)\z') {
             throw "Privacy verification failed (exit $($result.ExitCode)). $($result.Text) $($result.ErrorText)"
         }
-        $hostsState, $storeState, $usageState = $Matches[1], $Matches[2], $Matches[3]
+        $hostsState, $storeState, $accState, $usageState = $Matches[1], $Matches[2], $Matches[3], $Matches[4]
         if ($hostsState -eq 'custom') { Write-Warning 'Preserved a custom Android hosts file. MuMu domain rules were skipped.' }
-        Write-Step "MuMu domains $hostsState, MuMu Store $storeState, launcher usage access $usageState."
+        Write-Step "MuMu domains $hostsState, Store $storeState, accelerator $accState, launcher usage access $usageState."
     } catch {
         throw "Kitsune passed qualification. Privacy setup was incomplete. Retry with Kitsune.bat debloat --edition $($Context.Install.edition) --instance $($Context.Instance). $($_.Exception.Message)"
     }
@@ -1477,6 +1558,22 @@ function Invoke-Install {
     Invoke-Finalize -Context $target
 }
 
+function Open-MuMuManager {
+    $install = Resolve-MuMuInstall
+    $context = [pscustomobject]@{ Install=$install; Manager=(Resolve-MuMuManager $install.install_root) }
+    $launch = Get-MuMuWindowLaunch $context -ManagerWindow
+    $running = @(Get-Process -Name MuMuNxMain -ErrorAction SilentlyContinue)
+    try {
+        foreach ($process in $running) {
+            if ($process.Path -eq $launch.FileName) {
+                Write-Step 'The manager is already running. Exit it from the system tray, then run manager again.'
+                return
+            }
+        }
+    } finally { foreach ($process in $running) { $process.Dispose() } }
+    Start-MuMuWindow $launch
+}
+
 function Show-Help {
     Write-Host @'
 Usage:
@@ -1485,6 +1582,8 @@ Usage:
   Kitsune.bat finalize [--instance INDEX] [--edition global|chinese] [--boots 1..5]
   Kitsune.bat qualify  [--instance INDEX] [--edition global|chinese] [--boots 1..5]
   Kitsune.bat debloat  [--instance INDEX] [--edition global|chinese] [--boots 1..5]
+  Kitsune.bat play     [--instance INDEX] [--edition global|chinese]
+  Kitsune.bat manager  [--edition global|chinese]
 
 Actions:
   install   Run prepare and finalize from one .bat command, pausing for the in-app step.
@@ -1494,8 +1593,12 @@ Actions:
             then turn MuMu root off, qualify a clean cold boot and apply privacy settings.
   qualify   Repeat root-off cold-boot collision checks without changing root settings.
   debloat   Qualify an existing installation, then limit MuMu ads and reporting.
+            Disables the bundled Store and an unused factory MuMu accelerator.
             Keeps Android DNS, custom hosts files and game ad services unchanged.
             Disables cached Windows startup campaigns across the selected edition.
+  play      Open an Android 12 player with the trial button hidden for this launch.
+  manager   Open the Windows manager with the same title bar style.
+            Exit the target window first. These actions do not install or change root.
 
 Options:
   --instance INDEX       Optional override. By default, use the last/current MuMu instance.
@@ -1521,7 +1624,9 @@ function Invoke-Main {
         'Finalize' { Invoke-Finalize; return }
         'Qualify' { Invoke-Qualify; return }
         'Debloat' { Invoke-Qualify; return }
-        default { throw "Unknown action '$($script:Options.Action)'. Use install, prepare, finalize, qualify, or debloat." }
+        'Play' { [void](Start-Instance -Context (New-Context) -StyleTitleBar -MaxAttempts 1); return }
+        'Manager' { Open-MuMuManager; return }
+        default { throw "Unknown action '$($script:Options.Action)'. Use --help to list available actions." }
     }
 }
 
