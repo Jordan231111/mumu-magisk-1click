@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 rem The internet-facing step finishes before Kitsune.bat can request elevation.
 rem Pin raw Git bytes, including LF endings, to a single reviewed runtime commit.
-set "MUMU_REVISION=b8ce2562aee771f7dcfc1974f1d518659fc52d93"
+set "MUMU_REVISION=c56010986452afa5eaf1a66db98148d3455ecefa"
 set "MUMU_SOURCE=https://raw.githubusercontent.com/Jordan231111/mumu-magisk-1click/%MUMU_REVISION%/"
 if not defined LOCALAPPDATA (
     echo Cannot find your Local AppData folder. Use the extracted ZIP instead. 1>&2
@@ -17,9 +17,9 @@ echo Checking the MuMu Android 12 Kitsune installer...
  "$ErrorActionPreference='Stop'; try {" ^
  "$files=[ordered]@{" ^
  "  'Kitsune.bat'='482C6D3F555FB322D5910F394B75C336C1C0009454DDAFB9DC42EAAD6581F547';" ^
- "  'scripts/Kitsune.ps1'='0C0BE810A679CFD3C28547744C1E85BEE5E053505CFABC63EDC5CFFFDBBCCB89';" ^
- "  'scripts/MuMuConfig.ps1'='C09D9FF04ABAD3A09B008678D7EA492EEC8C6FA879219C8322468884E6003A34';" ^
- "  'scripts/mumu-guest-sanitize.sh'='D0A8D7CAF0C5FBE1FA69AF66C6268B447606F4947E3408D374D2F76094D3FF12';" ^
+ "  'scripts/Kitsune.ps1'='C5B683E646C35088323899088D0F612990B7311CD4A3C8175CA943C73F3CBE8E';" ^
+ "  'scripts/MuMuConfig.ps1'='84BA11AF1C1A6DBF8FE4D2AA3FB270C92DD60C29DBB37FD135AA00A5EEA9D3A2';" ^
+ "  'scripts/mumu-guest-sanitize.sh'='EC4C663B3600F39CE7926688F73E1D32ED152232C4C3C514DB8B853DD390D3B4';" ^
  "  'Tools/app-release.apk'='FAC319D2DE262FCFFF1684E13E1A5C61C486D2A773A7A8FFCFDBFE6F763A7FD4';" ^
  "};" ^
  "function Check-Path($path) { if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw ('Unexpected link: '+$path) } };" ^
@@ -59,5 +59,5 @@ if not "%errorlevel%"=="0" exit /b 1
 
 rem Transfer control without CALL so cmd does not expand the arguments twice.
 set "MUMU_ACTION=install"
-for %%A in (install prepare finalize qualify) do if /i "%~1"=="%%A" set "MUMU_ACTION="
+for %%A in (install prepare finalize qualify debloat) do if /i "%~1"=="%%A" set "MUMU_ACTION="
 "%MUMU_PACKAGE%\Kitsune.bat" %MUMU_ACTION% %*

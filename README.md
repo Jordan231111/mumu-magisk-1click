@@ -2,7 +2,7 @@
 
 # 🐾 MuMu Magisk 1-Click
 
-### Root your MuMu emulator with Magisk Kitsune in one command.
+### Root MuMu with Magisk Kitsune and reduce MuMu ads in one command.
 
 [![Stars](https://img.shields.io/github/stars/Jordan231111/mumu-magisk-1click?style=social)](https://github.com/Jordan231111/mumu-magisk-1click/stargazers) ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white) ![MuMu](https://img.shields.io/badge/MuMu-Global%20%26%20Chinese-success) ![License](https://img.shields.io/badge/License-CC%20BY--NC--ND%204.0-lightgrey) [![Telegram](https://img.shields.io/badge/Telegram-join-26A5E4?logo=telegram&logoColor=white)](https://t.me/+6EreKfc983UzMjgx)
 
@@ -15,6 +15,8 @@
 1. Install [MuMu Player](https://www.mumuplayer.com/download/) on **Windows 10 or 11**.
 2. In **Multi-Instance Manager**, create or choose an **Android 12 or 12L** instance.
 3. Back up your data, then **open only the instance you want to root**.
+
+After rooting, the installer reduces **MuMu ads and tracking**. It leaves in-game ads and DNS settings alone. To skip debloating, add `--no-debloat` before the final quote in Option A.
 
 > 💡 Have both editions? The installer picks **Global** first. For **Chinese** MuMu, add `--edition chinese` before the final quote in Option A.
 
@@ -45,11 +47,22 @@ Kitsune.bat install
 4. Wait for **All done!** Skip **Reboot** and press <kbd>Enter</kbd> in the command window.
 5. After MuMu restarts, tap **Grant** for **Shell**. If you miss the prompt, open **Superuser**, enable **[SharedUID] Shell** and press <kbd>Enter</kbd> when asked.
 
-✅ Wait for **Qualification boot 1 passed**. You're done!
+✅ Wait until the installer says Kitsune **is qualified** on your instance.
 
 ---
 
 ## ❓ FAQ & troubleshooting
+
+<details>
+<summary><b>Already rooted? How does ad filtering work?</b></summary>
+
+Already installed Kitsune with this tool? Open your instance and add `debloat` before the final quote in Option A. With the ZIP, run `.\Kitsune.bat debloat`.
+
+The installer verifies root, disables the bundled MuMu Store where supported and limits the launcher's access to app usage history. It blocks six MuMu domains in Android unless you have a custom hosts file. MuMu search and recommendations may stop working. Google Play stays enabled.
+
+It also switches off cached startup ads for this MuMu edition on Windows. It backs up the shared ad cache and marks it read-only when changed. Some MuMu ads and tracking may remain.
+
+</details>
 
 <details>
 <summary><b>Which instance gets rooted?</b></summary>

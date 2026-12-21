@@ -109,6 +109,14 @@ try {
     $result = Invoke-Recipe ($first.TrimEnd('"') + ' finalize --instance 2"') $runRoot $cacheRoot
     if ($result.ExitCode -ne 7 -or $result.Text -notmatch 'TEST_KITSUNE finalize --instance 2') { throw "Resume lost arguments or status. $($result.Text)" }
     $assertions++
+    foreach ($action in 'debloat --instance 2','--no-debloat') {
+        $result = Invoke-Recipe ($first.TrimEnd('"') + ' ' + $action + '"') $runRoot $cacheRoot
+        $expected = if ($action -eq '--no-debloat') { 'install --no-debloat' } else { $action }
+        if ($result.ExitCode -ne 0 -or -not $result.Text.Contains("TEST_KITSUNE $expected")) {
+            throw "Privacy action lost during launch. $($result.Text)"
+        }
+        $assertions++
+    }
     [IO.File]::WriteAllText("$cache\scripts\Kitsune.ps1",'Write-Host "TEST_KITSUNE changed"')
     $result = Invoke-Recipe $first $runRoot $cacheRoot
     if ($result.ExitCode -eq 0 -or $result.Text -match 'TEST_KITSUNE' -or $result.Text -notmatch 'SHA-256 mismatch') {
