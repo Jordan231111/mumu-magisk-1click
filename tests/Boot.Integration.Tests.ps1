@@ -3,6 +3,7 @@ param(
     [ValidateSet('global', 'chinese')][string]$Edition = 'global',
     [ValidateRange(1, 5)][int]$Boots = 3,
     [switch]$KitsuneInstall,
+    [switch]$DownloadInstall,
     [switch]$TestConfiguration,
     [string]$ReportPath
 )
@@ -19,6 +20,7 @@ if ($parseErrors.Count -gt 0) { throw 'Kitsune.ps1 has parse errors.' }
 } | ForEach-Object { $_.Extent.Text }) -join "`n")))
 
 Assert-Administrator
+if ($DownloadInstall) { $KitsuneInstall = $true }
 $discovery = @(
     '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', (Join-Path $repoRoot 'scripts\MuMuConfig.ps1'),
     '-Action', 'FindInstall', '--edition', $Edition, '--json'
@@ -216,11 +218,18 @@ try {
         # Pin the checked selection across interactive confirmations, even if
         # another guest starts while the user is responding to a dialog.
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        & (Join-Path $repoRoot 'Kitsune.bat') install --install-root $context.Install.install_root --edition $Edition --instance $context.Instance --boots $Boots
+        $targetArgs = @('--install-root', $context.Install.install_root, '--edition', $Edition, '--instance', $context.Instance, '--boots', $Boots)
+        if ($DownloadInstall) {
+            $report.launcher = 'GetKitsune.cmd'
+            & (Join-Path $repoRoot 'GetKitsune.cmd') @targetArgs
+        } else {
+            $report.launcher = 'Kitsune.bat install'
+            & (Join-Path $repoRoot 'Kitsune.bat') install @targetArgs
+        }
         $code = $LASTEXITCODE
         $report.install_seconds = [math]::Round($watch.Elapsed.TotalSeconds, 3)
         $report.install_exit = $code
-        if ($code -ne 0) { throw "Kitsune.bat install failed on disposable instance $index with exit $code." }
+        if ($code -ne 0) { throw "$($report.launcher) failed on disposable instance $index with exit $code." }
     }
 } finally {
     if ($ownedCreation -and (Test-Path -LiteralPath $instancePath -PathType Container)) {

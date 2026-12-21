@@ -10,7 +10,7 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('mumu-one-command-' + [Guid]::
 $assertions = 0
 
 function Invoke-Recipe {
-    param([string]$Recipe, [string]$Directory)
+    param([string]$Recipe, [string]$Directory, [string]$CacheRoot)
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $env:ComSpec
     $start.Arguments = $Recipe.Substring('cmd.exe'.Length).TrimStart()
@@ -21,6 +21,7 @@ function Invoke-Recipe {
     $start.RedirectStandardError = $true
     $start.EnvironmentVariables['MUMU_NO_PAUSE'] = '1'
     $start.EnvironmentVariables.Remove('MUMU_ELEVATED_CHILD')
+    if ($CacheRoot) { $start.EnvironmentVariables['LOCALAPPDATA'] = $CacheRoot }
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $start
     try {
@@ -50,8 +51,82 @@ try {
     $sourceUri = ([Uri]($sourceRoot + '\')).AbsoluteUri
     $readme = [IO.File]::ReadAllText((Join-Path $repoRoot 'README.md'))
     $recipes = [regex]::Matches($readme, '(?m)^cmd\.exe /d /c "[^\r\n]+"')
-    if ($recipes.Count -ne 2) { throw 'Expected the Setup and Restore download commands in README.md.' }
-    foreach ($entry in $recipes) {
+    if ($recipes.Count -ne 3 -or $recipes[0].Value -notmatch 'GetKitsune\.cmd') {
+        throw 'The full Kitsune download must be first, followed by Setup and Restore.'
+    }
+    $prefix = 'https://raw.githubusercontent.com/Jordan231111/mumu-magisk-1click/main/'
+    $first = $recipes[0].Value.Replace($prefix, $sourceUri)
+    if ($first -eq $recipes[0].Value -or $first -match 'https?://') { throw 'Unrecognized Kitsune download source.' }
+
+    # Check the release pins against Git's LF bytes, even on a CRLF checkout.
+    $bootstrap = [IO.File]::ReadAllText("$repoRoot\GetKitsune.cmd")
+    $rev = [regex]::Match($bootstrap,'MUMU_REVISION=([0-9a-f]{40})"').Groups[1].Value
+    if (-not $rev) { throw 'Missing runtime commit.' }
+    $localSource = "$sourceRoot\$rev"
+    $null = [IO.Directory]::CreateDirectory("$localSource\scripts")
+    $null = [IO.Directory]::CreateDirectory("$localSource\Tools")
+    $remote = 'https://raw.githubusercontent.com/Jordan231111/mumu-magisk-1click/'
+    $bootstrap = $bootstrap.Replace($remote,$sourceUri).Replace("'=https'","'=file'")
+    if ($bootstrap -match 'https?://') { throw 'Fixture must stay offline.' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($file in 'Kitsune.bat','scripts/Kitsune.ps1','scripts/MuMuConfig.ps1','scripts/mumu-guest-sanitize.sh','Tools/app-release.apk') {
+            $path = Join-Path $repoRoot $file
+            if ($file.EndsWith('.apk')) { $bytes = [IO.File]::ReadAllBytes($path) }
+            else { $bytes = [Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($path).Replace("`r`n","`n")) }
+            $pin = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')
+            if (-not $bootstrap.Contains("'$file'='$pin'")) { throw "Update the reviewed commit and SHA-256 in GetKitsune.cmd for $file." }
+            if ($file -eq 'scripts/Kitsune.ps1') {
+                $stub = 'Write-Host ("TEST_KITSUNE " + ($args -join " ")); if ($args[0] -eq "finalize") { exit 7 }; exit 0'
+                $bytes = [Text.Encoding]::UTF8.GetBytes($stub)
+            } elseif ($file -ne 'Kitsune.bat') {
+                $bytes = [Text.Encoding]::UTF8.GetBytes("fixture $file")
+            }
+            $newPin = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')
+            $bootstrap = $bootstrap.Replace($pin,$newPin)
+            [IO.File]::WriteAllBytes("$localSource\$file",$bytes)
+        }
+    } finally { $sha.Dispose() }
+    # Reproduce GitHub raw text line endings, with local fixture URLs and
+    # test hashes. The actual batch launcher dispatches to the harmless stub.
+    [IO.File]::WriteAllText("$sourceRoot\GetKitsune.cmd",$bootstrap.Replace("`r`n","`n"))
+    $runRoot = "$testRoot\one & [paste]!"
+    $cacheRoot = "$testRoot\cache & [user]!"
+    $cache = "$cacheRoot\MuMu-Magisk-1Click\$rev"
+    $null = [IO.Directory]::CreateDirectory($runRoot)
+    $result = Invoke-Recipe $first $runRoot $cacheRoot
+    if ($result.ExitCode -ne 0 -or $result.Text -notmatch 'TEST_KITSUNE install\s*$' -or
+        @(Get-ChildItem -LiteralPath $cache -File -Recurse).Count -ne 5) { throw "Fresh Kitsune recipe failed. $($result.Text)" }
+    $assertions++
+
+    # No network or bundle download is possible from here.
+    [IO.File]::Delete("$localSource\Tools\app-release.apk")
+    $result = Invoke-Recipe ($first.TrimEnd('"') + ' --instance 2 --edition chinese"') $runRoot $cacheRoot
+    if ($result.ExitCode -ne 0 -or $result.Text -notmatch 'TEST_KITSUNE install --instance 2 --edition chinese') {
+        throw "Cached launch or target selection failed. $($result.Text)"
+    }
+    $assertions++
+    $result = Invoke-Recipe ($first.TrimEnd('"') + ' finalize --instance 2"') $runRoot $cacheRoot
+    if ($result.ExitCode -ne 7 -or $result.Text -notmatch 'TEST_KITSUNE finalize --instance 2') { throw "Resume lost arguments or status. $($result.Text)" }
+    $assertions++
+    [IO.File]::WriteAllText("$cache\scripts\Kitsune.ps1",'Write-Host "TEST_KITSUNE changed"')
+    $result = Invoke-Recipe $first $runRoot $cacheRoot
+    if ($result.ExitCode -eq 0 -or $result.Text -match 'TEST_KITSUNE' -or $result.Text -notmatch 'SHA-256 mismatch') {
+        throw "Modified cache was not refused. $($result.Text)"
+    }
+    $assertions++
+    foreach ($failure in 'missing','corrupt') {
+        if ($failure -eq 'corrupt') { [IO.File]::WriteAllText("$localSource\Tools\app-release.apk",'damaged') }
+        $fresh = "$testRoot\$failure"
+        $result = Invoke-Recipe $first $runRoot $fresh
+        if ($result.ExitCode -eq 0 -or $result.Text -match 'TEST_KITSUNE' -or
+            @(Get-ChildItem -LiteralPath "$fresh\MuMu-Magisk-1Click" -Force).Count -ne 0) {
+            throw "A $failure download ran or left files. $($result.Text)"
+        }
+        $assertions++
+    }
+
+    foreach ($entry in $recipes[1..2]) {
         $recipe = $entry.Value.Replace('https://raw.githubusercontent.com/Jordan231111/mumu-magisk-1click/main/', $sourceUri)
         if ($recipe -eq $entry.Value) { throw 'README download source was not recognized.' }
         $runRoot = Join-Path $testRoot ([Guid]::NewGuid().ToString('N') + ' & [repeat]')
