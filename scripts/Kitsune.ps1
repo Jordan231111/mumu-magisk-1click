@@ -821,6 +821,12 @@ function Push-Sanitizer {
     if ($check.Text -cne 'ABSENT') { throw 'Unexpected guest upload destination or hash. Refusing to overwrite it.' }
     $pushCommand = 'push "{0}" "{1}"' -f $localPath, $script:RemoteSanitizer
     Wait-ForManagerAdb -Context $Context
+    # Some Manager versions strip the inner quotes before starting adb.
+    # Prefer a boot-verified connection with separate arguments for these
+    # paths. Older layouts without a direct transport still use Manager.
+    if (-not $Context.AdbTransport -and $localPath -cmatch '[^A-Za-z0-9_:.\\/-]') {
+        [void](Test-ExistingAdbTransport $Context ((Get-ClockMs) + 10000))
+    }
     Write-Step 'Uploading the guest helper to the selected Android instance'
     $pushResult = $null
     for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -835,7 +841,7 @@ function Push-Sanitizer {
         }
     }
     if (-not (Test-CommandSuccess $pushResult)) {
-        throw "Sanitizer upload failed after three bounded attempts: $($pushResult.Text)"
+        throw "Sanitizer upload failed after three bounded attempts: $($pushResult.Text) $($pushResult.ErrorText)"
     }
     $verify = Invoke-ManagerShell -Context $Context -Command "sha256sum $script:RemoteSanitizer"
     $match = [regex]::Match($verify.Text, '\A([0-9a-f]{64})\s+' + [regex]::Escape($script:RemoteSanitizer) + '\z')

@@ -217,6 +217,37 @@ try {
         $refused = $false
         try { Invoke-Manager $ctx @('adb','-v','0','-c','shell id -u') | Out-Null } catch { $refused = $true }
         Assert-True ($refused -and $script:Invocations -eq 0) 'A stale connection was used after another boot.'
+
+        # Manager re-splits a nested push command at spaces on some builds.
+        # Exercise a real file and the full upload, including both hash checks.
+        $ctx.AdbTransport = $null
+        $script:AdbId = $script:BootId
+        $script:RemoteSanitizer = '/data/local/tmp/mumu-magisk-path-test.sh'
+        $script:Options = @{GuestScript="$testRoot\A & B [$([char]0x4E2D)]\helper.sh"}
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($script:Options.GuestScript))
+        [IO.File]::WriteAllText($script:Options.GuestScript,'test upload')
+        $script:Sha = (Get-FileHash -LiteralPath $script:Options.GuestScript).Hash.ToLowerInvariant()
+        function Wait-ForManagerAdb { }
+        function Invoke-ManagerShell {
+            param($Context,$Command)
+            if ($Command -like 'if test*') { return @{Text='ABSENT'} }
+            if ($Command -like 'sha256sum*') { return @{Text="$script:Sha  $script:RemoteSanitizer"} }
+            if ($Command -like '*chmod 700*') { return @{Text='READY'} }
+            if ($Command -eq 'cat /proc/sys/kernel/random/boot_id') { return @{ExitCode=0; Text=$script:BootId} }
+            throw "Unexpected command: $Command"
+        }
+        function Invoke-NativeCommand {
+            param($FilePath,$Arguments)
+            if ($FilePath -ne "$($folder.FullName)\adb.exe" -or $Arguments[0] -ne '-s' -or
+                $Arguments[1] -ne '127.0.0.1:16000') { throw 'Complex path passed through Manager or used the wrong ADB target.' }
+            if ($Arguments[2] -eq 'push') {
+                Assert-True ($Arguments.Count -eq 5 -and $Arguments[3] -ceq $script:Options.GuestScript -and
+                    $Arguments[4] -ceq $script:RemoteSanitizer) 'Push did not preserve source and destination arguments.'
+                $script:Invocations++
+            }
+            return @{ExitCode=0; Text=$script:AdbId}
+        }
+        Assert-True ((Push-Sanitizer $ctx) -ceq $script:Sha -and $script:Invocations -eq 1) 'Upload did not complete in one verified push.'
     }
     & {
         . $definitions
