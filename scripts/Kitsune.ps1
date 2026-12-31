@@ -643,8 +643,16 @@ function Get-ManagerRuntime {
     $result = Invoke-Manager $Context @('info','-v',$Context.Instance) -Description 'MuMu state' -TimeoutSeconds 5 -Deadline $Deadline -AllowFailure
     if (-not (Test-CommandSuccess $result)) { return $null }
     $state = Convert-ManagerJson $result 'MuMu state'
-    if ([string]$state.index -cne [string]$Context.Instance -or [string]$state.android_version -notin @('12','12.0') -or
-        ($Context.Selected.created_timestamp -and [string]$state.created_timestamp -ne [string]$Context.Selected.created_timestamp)) {
+    $disk = $Context.Selected
+    $version = [string]$state.android_version
+    # Older Managers omit android_version. Only use the verified folder's
+    # version when we can also match its creation time to the Manager record.
+    if (-not $state.PSObject.Properties['android_version'] -and $disk.created_timestamp -gt 0) {
+        $version = $disk.android_version
+    }
+    if ([string]$state.index -cne [string]$Context.Instance -or [string]$state.index -cne $disk.index -or
+        $version -notin @('12','12.0') -or
+        ($disk.created_timestamp -and [string]$state.created_timestamp -cne [string]$disk.created_timestamp)) {
         throw 'MuMu reported a different instance. Refusing a transition.'
     }
     if ($state.is_android_started -isnot [bool] -or $state.is_process_started -isnot [bool]) { return $null }
@@ -1328,10 +1336,8 @@ function Resolve-TargetInstance {
 
 function Assert-ManagerIdentity {
     param($Context)
-    $disk = Get-SelectedInstance $Context -Refresh
-    $info = Get-ManagerRuntime $Context
-    if ([string]$info.index -cne $disk.index -or [string]$info.android_version -notin @('12','12.0') -or
-        ($disk.created_timestamp -gt 0 -and [string]$info.created_timestamp -ne [string]$disk.created_timestamp)) {
+    [void](Get-SelectedInstance $Context -Refresh)
+    if (-not (Get-ManagerRuntime $Context)) {
         throw "Manager and disk disagree for instance $($Context.Instance). Refusing changes."
     }
 }

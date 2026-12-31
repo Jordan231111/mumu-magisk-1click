@@ -176,6 +176,46 @@ try {
 
     & {
         . $definitions
+        $install = [pscustomobject]@{ edition='chinese'; install_root=$testRoot; vms_path=$vms }
+        $ctx = [pscustomobject]@{ Install=$install; Instance='0' }
+        $configs = "$vms\MuMuPlayer-12.0-0\configs"
+        [void][IO.Directory]::CreateDirectory($configs)
+        $extra = "$configs\extra_config.json"
+        [IO.File]::WriteAllText($extra,'{"series":"12.0","createTime":1721180910349678}')
+        function Invoke-Manager {
+            param($Context,$Arguments)
+            if (($Arguments -join ' ') -cne 'info -v 0') { throw 'Unexpected identity query.' }
+            [pscustomobject]@{ ExitCode=0; Text=($response | ConvertTo-Json -Compress) }
+        }
+
+        # Issue #8: MuMuManager's documented info response omits android_version.
+        $legacy = @{ index='0'; created_timestamp=1721180910349678L; error_code=0
+                     is_process_started=$true; is_android_started=$false }
+        foreach ($version in @(@{}, @{android_version='12'}, @{android_version='12.0'})) {
+            $response = $legacy + $version
+            Assert-ManagerIdentity $ctx
+            $state = Get-ManagerRuntime $ctx
+            Assert-True ($state.is_process_started -and -not $state.is_android_started) 'Lost valid Manager state during identity verification.'
+        }
+        foreach ($change in @(@{index='1'}, @{created_timestamp=1721180910349679L}, @{created_timestamp=$null},
+                              @{android_version='15.0'}, @{android_version=$null}, @{android_version=''},
+                              @{is_android_started='false'})) {
+            $response = $legacy.Clone()
+            foreach ($key in $change.Keys) { $response[$key] = $change[$key] }
+            $rejected = $false
+            try { Assert-ManagerIdentity $ctx } catch { $rejected = $_.Exception.Message -match 'Refusing' }
+            Assert-True $rejected "Accepted contradictory or incomplete Manager state: $($change | ConvertTo-Json -Compress)"
+        }
+        $response = $legacy
+        [IO.File]::WriteAllText($extra,'{"series":"12.0"}')
+        $unverified = [pscustomobject]@{ Install=$install; Instance='0' }
+        $rejected = $false
+        try { Assert-ManagerIdentity $unverified } catch { $rejected = $_.Exception.Message -match 'Refusing' }
+        Assert-True $rejected 'Accepted a missing Manager version without a verified creation timestamp.'
+    }
+
+    & {
+        . $definitions
         $script:Time = 0
         $script:Stops = 0
         $script:Poll = 0
