@@ -994,6 +994,238 @@ function Set-MuMuMarketingGuide {
     return $result.changed
 }
 
+function Get-PlayerFeatureProfile {
+    # MuMu reads this file as an allow-list, not as an override. Preserve
+    # the default values of all switches exposed by the Android 12 player
+    # except login (the trial entry). Some toolbar items have no switch in
+    # this format, so creating a profile requires the explicit HIDE choice.
+    $enabled = @(
+        'customer_service','tabbar','topbar','message_center','main_menu','user_account','setting_center',
+        'diagnosis','faq','feedback','updater','about_us','restart','tool_menu','android_item','multi_task',
+        'go_home','go_back','win_manager','top_window','mini_window','rotate','full_screen','restore_win_size',
+        'key_mapper','operation_recorder','multi_player','synchronizer','start_or_stop_sync','pause_or_resume_sync',
+        'multi_tag_in_setting_center','screenshot','screen_recorder','apk_installer','associate_apk',
+        'share_folder','file_transporter','more_tools','shake','gps','volume','uu','game_tools','uu_remote',
+        'quit_confirm','shortcut_manager','network_setting_in_setting_center','startup_middle_logo',
+        'startup_show_normal','other_setting_in_setting_center','reboot_emulator','boss_key','fixed_window_info',
+        'auto_selected_pre_tab_item','top_notice','sub_win','auto_mute_when_hidden','startup_topmost_emulator',
+        'run_limitations_in_setting_center','service','hidden_multi_run_entrance_in_main_menu','main_menu_button',
+        'main_setting_center','main_update_button','not_main_theme_dark_default','privacy_window_show',
+        'not_title_use_game_icon','not_mini_title_use_game_icon','fast_start','device_menu_guide',
+        'help_center_frequently_questions','help_center_feedback','game_utils','not_passive_start','nxmain_auto_start'
+    )
+    $disabled = @('login','apps','hidden_device_tab','not_launch_device_first_run',
+        'hidden_novice_guide_first_run','feature_hidden_member_expiration_reminder')
+    $features = [ordered]@{}
+    foreach ($key in $enabled) { $features[$key] = @{ enabled='true' } }
+    foreach ($key in $disabled) { $features[$key] = @{ enabled='false' } }
+    return [ordered]@{mumu_magisk_1click='titlebar-v1'; feature=$features}
+}
+
+function Test-PlayerFeatureSchema {
+    param([string]$Player, $Features)
+    # The layout matters, not the MuMu release number. Never provision a
+    # guessed list for a player that defines new or different features.
+    $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $Features.feature.Keys) { [void]$expected.Add($name) }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $pattern = [regex]'\x00feature\.([a-zA-Z0-9_.-]+)\.enabled(?=\x00)'
+    $stream = [IO.File]::OpenRead($Player)
+    try {
+        $buffer = [byte[]]::new(256KB)
+        $tail = ''
+        while (($n = $stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+            $block = $tail + [Text.Encoding]::ASCII.GetString($buffer,0,$n)
+            foreach ($match in $pattern.Matches($block)) {
+                $name = $match.Groups[1].Value
+                if ($name -cne 'nxmain_keep_alived') { [void]$seen.Add($name) }
+            }
+            $tail = $block.Substring([Math]::Max(0,$block.Length - 256))
+        }
+    } finally { $stream.Dispose() }
+    return $seen.SetEquals($expected)
+}
+
+function Set-MuMuPlayerAppearance {
+    param($Install, [string]$Player, [switch]$CreateProfile, [switch]$Restore)
+    $root = Assert-LocalPath $Install.install_root
+    if ($Player -ne [IO.Path]::Combine($root,'nx_device\12.0\shell\MuMuNxDevice.exe')) { throw 'Unexpected Android 12 player path.' }
+    Assert-NoLinks $Player
+    $folder = [IO.Path]::Combine($root,'overlay\nx_device\12.0')
+    $path = [IO.Path]::Combine($folder,'features.json')
+    Assert-NoLinks $path
+    if (-not [IO.Directory]::Exists($folder)) { return 'unsupported' }
+    $features = Get-PlayerFeatureProfile
+    $text = ConvertTo-Json -InputObject $features -Depth 5 -Compress
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
+    if ([IO.File]::Exists($path)) {
+        if ([IO.FileInfo]::new($path).Length -ne $bytes.Length) { return 'custom' }
+        $original = [IO.File]::ReadAllBytes($path)
+        if (-not [Linq.Enumerable]::SequenceEqual($original,$bytes)) { return 'custom' }
+        # On a subsequent run, retire our own allow-list if a player update
+        # added controls. Leave any vendor or user edits entirely alone.
+        if (-not $Restore -and (Test-PlayerFeatureSchema $Player $features)) { return 'installed' }
+        if ($script:Options.DryRun) { return 'would-restore' }
+        Assert-FileUnchanged @{Path=$path; Original=$original}
+        [IO.File]::Delete($path)
+        if ($Restore) { return 'restored' }
+        return 'unsupported'
+    }
+    if ($Restore) { return 'absent' }
+    if (-not $CreateProfile) { return 'shortcuts' }
+    if (-not (Test-PlayerFeatureSchema $Player $features)) { return 'unsupported' }
+    if ($script:Options.DryRun) { return 'would-install' }
+    $plan = New-ChangePlan
+    $plan.Files.Add(@{Path=$path; Original=$null; Bytes=$bytes})
+    Invoke-ChangePlan $plan
+    Assert-FileUnchanged @{Path=$path; Original=$bytes}
+    return 'installed'
+}
+
+function Get-LocalShortcutFolder {
+    param([string]$Path)
+    if (-not $Path) { return }
+    try {
+        $base = Assert-LocalPath $Path
+        Assert-NoLinks $base
+        if ([IO.Directory]::Exists($base)) { return $base }
+    } catch { Write-Warning "Skipping shortcuts in $Path. $($_.Exception.Message)" }
+}
+
+function Get-MuMuMenuShortcuts {
+    param([string]$Desktop, [string]$Programs)
+    # Only per-user MuMu links. Never change a system shortcut, a taskbar
+    # pin, or a custom launcher pointing at another program.
+    foreach ($base in $Desktop,$Programs) {
+        if (-not $base) { continue }
+        $folders = @($base)
+        if ($base -eq $Programs) { $folders += [IO.Directory]::GetDirectories($base,'MuMu*') }
+        foreach ($dir in $folders) {
+            if ($dir -ne $base -and ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            foreach ($link in [IO.Directory]::GetFiles($dir,'MuMu*.lnk')) {
+                if ([IO.File]::GetAttributes($link) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::ReadOnly)) { continue }
+                $link
+            }
+        }
+    }
+}
+
+function New-MuMuShortcutBytes {
+    param($Shell, [string]$Folder, [string]$Target, [string]$Arguments, [byte[]]$Original)
+    $temp = [IO.Path]::Combine($Folder,[guid]::NewGuid().ToString('N') + '.lnk')
+    try {
+        if ($Original) { Write-NewFile $temp $Original }
+        $link = $Shell.CreateShortcut($temp)
+        if (-not $Original) {
+            $link.TargetPath = $Target
+            $link.WorkingDirectory = [IO.Path]::GetDirectoryName($Target)
+        }
+        $link.Arguments = $Arguments
+        $link.Save()
+        $saved = $Shell.CreateShortcut($temp)
+        if ($saved.TargetPath -ne $Target -or $saved.Arguments -cne $Arguments) {
+            throw 'Windows did not save the expected MuMu shortcut.'
+        }
+        return ,([IO.File]::ReadAllBytes($temp))
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
+}
+
+function Set-MuMuLaunchAppearance {
+    param($Install, $Windows,
+        [string]$Desktop = [Environment]::GetFolderPath('DesktopDirectory'),
+        [string]$Programs = [Environment]::GetFolderPath('Programs'),
+        [string]$LocalData = [Environment]::GetFolderPath('LocalApplicationData'),
+        [switch]$Restore)
+
+    $plan = New-ChangePlan
+    if ($script:Options.DryRun) { throw 'Launch appearance changes require a verified installation.' }
+    $Desktop = Get-LocalShortcutFolder $Desktop
+    $Programs = Get-LocalShortcutFolder $Programs
+    $support = [IO.Path]::Combine((Assert-LocalPath $LocalData),'MuMu-Magisk-1Click','appearance')
+    Assert-NoLinks $support
+    # Shortcuts must survive removal of a ZIP extraction or an old runtime
+    # cache. Publish only the verified, non-executable Qt stylesheet here.
+    $style = [IO.Path]::Combine($support,'mumu-titlebar.qss')
+    Assert-NoLinks $style
+    if (-not $Restore) {
+        # Only publish the bytes whose digest the caller verified.
+        $bytes = $Windows.StyleBytes
+        if ($bytes -isnot [byte[]] -or -not $bytes.Length) { throw 'Missing verified title bar stylesheet.' }
+        [void][IO.Directory]::CreateDirectory($support)
+        Assert-NoLinks $support
+        if (-not [IO.File]::Exists($style)) {
+            $plan.Files.Add(@{ Path=$style; Bytes=$bytes; Original=$null })
+            Invoke-ChangePlan $plan
+            $plan = New-ChangePlan
+        }
+        Assert-FileUnchanged @{Path=$style; Original=$bytes}
+    }
+    if ([IO.File]::Exists($style) -and $style -cmatch '[^\x00-\x7f]') {
+        $short = (New-Object -ComObject Scripting.FileSystemObject).GetFile($style).ShortPath
+        if ($short -and $short -cnotmatch '[^\x00-\x7f]') { $style = $short }
+    }
+    $suffix = '-stylesheet "' + $style + '"'
+    $shell = New-Object -ComObject WScript.Shell
+    $count = 0
+    $playerArgs = $Windows.Player.Arguments -replace ' -stylesheet .+$',''
+    $vmPrefix = if ($Install.edition -eq 'global') { 'MuMuPlayerGlobal' } else { 'MuMuPlayer' }
+    $playerPattern = '^-v (0|[1-9][0-9]*)(?: --vm ' + $vmPrefix + '-12(?:\.0)?-\1)?\z'
+    $desktopPlayer = $null
+    foreach ($path in Get-MuMuMenuShortcuts $Desktop $Programs) {
+        $original = [IO.File]::ReadAllBytes($path)
+        $link = $shell.CreateShortcut($path)
+        $target = $link.TargetPath
+        $plain = [string]$link.Arguments
+        $styled = $plain -ceq $suffix -or $plain.EndsWith(' ' + $suffix,[StringComparison]::Ordinal)
+        if ($styled) { $plain = $plain.Substring(0,$plain.Length - $suffix.Length).TrimEnd() }
+        $directory = [IO.Path]::GetDirectoryName($path)
+        $location = if ($directory -eq $Desktop) { 'desktop' }
+                    elseif ($directory -eq $Programs) { 'programs' }
+                    else { 'menu-' + [IO.Path]::GetFileName($directory) }
+        if ($target -eq $Windows.Main.FileName) {
+            if ($plain -cnotin @('','--from-shortcut')) { continue }
+        } elseif ($target -eq $Windows.Player.FileName) {
+            if ($plain -cnotmatch $playerPattern -or (-not $Restore -and $Matches[1] -cne $Windows.Instance)) { continue }
+            if ($location -eq 'desktop') { $desktopPlayer = $path }
+        } else { continue }
+        if ($styled -ne $Restore.IsPresent) { continue }
+        $argsText = if ($Restore) { $plain } else { ($plain + ' ' + $suffix).TrimStart() }
+        # A user may have cleared Local AppData after installation. Restore
+        # can still remove our exact arguments from the original shortcuts.
+        if ($Restore -and -not [IO.Directory]::Exists($support)) {
+            [void][IO.Directory]::CreateDirectory($support)
+            Assert-NoLinks $support
+        }
+        $replacement = New-MuMuShortcutBytes $shell $support $target $argsText $original
+        $backup = [IO.Path]::Combine($support, "$($Install.edition)-$location-$([IO.Path]::GetFileName($path)).bak")
+        Assert-NoLinks $backup
+        if (-not $Restore -and -not [IO.File]::Exists($backup)) {
+            $plan.Files.Add(@{Path=$backup; Original=$null; Bytes=$original})
+        }
+        $plan.Files.Add(@{Path=$path; Original=$original; Bytes=$replacement})
+        $count++
+    }
+    if (-not $Restore -and -not $desktopPlayer -and $Windows.DirectLink -and $Desktop) {
+        if ($playerArgs -cnotmatch $playerPattern -or $Matches[1] -cne $Windows.Instance) { throw 'Unverified MuMu shortcut arguments.' }
+        $path = [IO.Path]::Combine($Desktop, "MuMuPlayer $($Install.edition) - Android 12 ($($Windows.Instance)).lnk")
+        Assert-NoLinks $path
+        if (-not [IO.File]::Exists($path)) {
+            $new = New-MuMuShortcutBytes $shell $support $Windows.Player.FileName "$playerArgs $suffix"
+            $plan.Files.Add(@{Path=$path; Original=$null; Bytes=$new})
+            $desktopPlayer = $path
+            $count++
+        }
+    }
+    Invoke-ChangePlan $plan
+    if (-not $Restore -and $Windows.DirectLink) {
+        if ($desktopPlayer) { return "Updated $count MuMu shortcut(s). Open '$([IO.Path]::GetFileNameWithoutExtension($desktopPlayer))' on your desktop." }
+        Write-Warning 'No eligible desktop shortcut for the player. Left existing custom shortcuts unchanged.'
+    }
+    return "Updated $count MuMu shortcut(s)."
+}
+
 function Set-MuMuStartupPrivacy {
     param([ValidateSet('global','chinese')][string]$Edition)
     $userRoot = Get-UserDataRoot

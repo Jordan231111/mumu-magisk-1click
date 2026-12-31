@@ -9,6 +9,7 @@ $script:Options = @{
     GuestScript = $null
     Boots       = 1
     NoDebloat   = $false
+    AllPlayerWindows = $false
 }
 
 $script:ExpectedApkSha256 = 'fac319d2de262fcfff1684e13e1a5c61c486d2a773a7a8ffcfdbfe6f763a7fd4'
@@ -100,7 +101,7 @@ function Read-Arguments {
     if ($script:Options.NoDebloat -and $script:Options.Action -notin @('install','finalize','help')) {
         throw '--no-debloat applies only to install or finalize.'
     }
-    if ($script:Options.Action -eq 'manager' -and $seen.instance) { throw 'The Windows manager has no instance number.' }
+    if ($script:Options.Action -in @('manager','restore-ui') -and $seen.instance) { throw 'This action applies to the selected MuMu edition.' }
     switch ($script:Options.Edition) {
         'g' { $script:Options.Edition = 'global' }
         'cn' { $script:Options.Edition = 'chinese' }
@@ -117,7 +118,7 @@ function Read-Arguments {
     }
     if (-not $script:Options.ApkPath) { $script:Options.ApkPath = $script:DefaultApk }
     if (-not $script:Options.GuestScript) { $script:Options.GuestScript = $script:DefaultGuestScript }
-    if ($script:Options.Action -notin @('help','play','manager') -and -not [IO.File]::Exists($script:Options.GuestScript)) {
+    if ($script:Options.Action -notin @('help','play','manager','restore-ui') -and -not [IO.File]::Exists($script:Options.GuestScript)) {
         throw "Missing guest script: $($script:Options.GuestScript)"
     }
 }
@@ -261,7 +262,7 @@ function Get-WindowsPowerShellPath {
 }
 
 function Invoke-ConfigHelper {
-    param([string]$Action,$Install)
+    param([string]$Action,$Install,$Windows)
     if (-not [IO.File]::Exists($script:ConfigHelper)) { throw "Required helper is missing: $script:ConfigHelper" }
     # Isolate the standalone CLI's functions and option state. No helper
     # subprocess, console encoding conversion or second registry scan.
@@ -272,7 +273,7 @@ function Invoke-ConfigHelper {
         $script:Options.Json = $true
     }
     & $helper {
-        param($Action,$Edition,$Root,$Install)
+        param($Action,$Edition,$Root,$Install,$Windows)
         if ($Action -eq 'FindInstall') {
             $script:Options.InstallRoot = $Root
             Find-MuMuInstall $Edition
@@ -284,9 +285,25 @@ function Invoke-ConfigHelper {
                 if (Clear-MuMuDesktopAd -Edition $Install.edition) { Write-Host 'Cleared the cached MuMu desktop promotion.' }
             } catch { Write-Warning "Could not clear the MuMu desktop promotion. $($_.Exception.Message)" }
             Set-MuMuStartupPrivacy -Edition $Install.edition
+        } elseif ($Action -eq 'TitleBar') {
+            $restore = [bool]$Windows.Restore
+            try {
+                $status = Set-MuMuPlayerAppearance $Install $Windows.Player.FileName -CreateProfile:([bool]$Windows.AllPlayerWindows) -Restore:$restore
+            } catch {
+                if ($restore) { throw }
+                Write-Warning "Could not apply the player preference. $($_.Exception.Message)"
+                $status = 'unavailable'
+            }
+            if ($status -eq 'custom') { Write-Warning 'Preserved the existing custom MuMu player configuration.' }
+            if ($status -eq 'unsupported') { Write-Warning 'This MuMu layout does not support the player preference.' }
+            $Windows.DirectLink = $status -ne 'installed'
+            $summary = Set-MuMuLaunchAppearance -Install $Install -Windows $Windows -Restore:$restore
+            if ($restore) { return "Player profile $status. $summary Restart MuMu to see the changes." }
+            if ($status -eq 'installed') { return "Trial button hidden on future Android 12 player launches in this edition. $summary" }
+            return "$summary Opening the player inside Multi-Instance Manager can still show the trial button."
         } elseif ($Action -eq 'RepairBasePaths') { Repair-MuMuBaseImagePaths $Install }
         else { throw "Unknown configuration action: $Action" }
-    } $Action $script:Options.Edition $script:Options.InstallRoot $Install
+    } $Action $script:Options.Edition $script:Options.InstallRoot $Install $Windows
 }
 
 function Resolve-MuMuInstall {
@@ -333,8 +350,20 @@ function Resolve-MuMuManager {
     return Get-VerifiedMuMuPath $matches[0].FullName $resolvedRoot
 }
 
+function Get-VerifiedTitleBarStyle {
+    $path = Get-VerifiedMuMuPath $script:TitleBarStyle $script:RepositoryRoot
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-','') }
+    finally { $hash.Dispose() }
+    if ($digest -ne '7948AEF16C33015F8F710A4B802EB53F0767B4D1EB196E20FF65310CCE1B5B21') {
+        throw 'Unexpected title bar stylesheet. Download a fresh copy.'
+    }
+    return @{ Path=$path; Bytes=$bytes }
+}
+
 function Get-MuMuWindowLaunch {
-    param($Context, [switch]$ManagerWindow)
+    param($Context, [switch]$ManagerWindow, $VerifiedStyle = (Get-VerifiedTitleBarStyle))
     $root = [IO.Path]::GetFullPath($Context.Install.install_root).TrimEnd('\')
     $arguments = @()
     if ($ManagerWindow) {
@@ -356,7 +385,7 @@ function Get-MuMuWindowLaunch {
     }
 
     # Qt reads the stylesheet at startup. Use only the bundled local rules.
-    $style = Get-VerifiedMuMuPath $script:TitleBarStyle $script:RepositoryRoot
+    $style = $VerifiedStyle.Path
     # Some Windows builds lose Unicode when passing argv to Qt. A Windows
     # short name refers to the same file and requires no staging or renaming.
     if ($style -cmatch '[^\x00-\x7f]') {
@@ -364,9 +393,6 @@ function Get-MuMuWindowLaunch {
         $short = $fileSystem.GetFile($style).ShortPath
         if ($short -and $short -cnotmatch '[^\x00-\x7f]') { $style = $short }
         else { Write-Warning 'This MuMu version may ignore the title bar style in a Unicode folder.' }
-    }
-    if ((Get-FileHash -LiteralPath $style -Algorithm SHA256).Hash -ne '7948AEF16C33015F8F710A4B802EB53F0767B4D1EB196E20FF65310CCE1B5B21') {
-        throw 'Unexpected title bar stylesheet. Download a fresh copy.'
     }
     $arguments += @('-stylesheet', $style)
     $start = [Diagnostics.ProcessStartInfo]::new()
@@ -1450,7 +1476,7 @@ function Invoke-Prepare {
     Write-Host '  2. Leave Reboot untouched and return to this console.'
     Write-Host '     If Android closes Kitsune during an update, reopen it and finish Direct Install.'
     if ($script:Options.Action -eq 'Install') {
-        Write-Host '  3. Press Enter here. The helper will perform the first System Mode boot.'
+        Write-Host '  3. Confirm here to start the first System Mode boot.'
     } else {
         Write-Host '  3. Run: Kitsune.bat finalize'
     }
@@ -1500,6 +1526,27 @@ function Invoke-PrivacySetup {
         Write-Step "Windows startup ad cache for MuMu $($Context.Install.edition): $startup."
     } catch {
         Write-Warning "Could not update MuMu's Windows startup ad cache. $($_.Exception.Message)"
+    }
+    # Do not make shared changes from a redirected test profile.
+    if ($env:APPDATA -ne [Environment]::GetFolderPath('ApplicationData')) {
+        Write-Step 'Redirected Windows profile. Skipping shared player and shortcut settings.'
+        return
+    }
+    try {
+        $style = Get-VerifiedTitleBarStyle
+        $windows = @{
+            Player = Get-MuMuWindowLaunch $Context -VerifiedStyle $style
+            Main = Get-MuMuWindowLaunch $Context -ManagerWindow -VerifiedStyle $style
+            StyleBytes = $style.Bytes
+            Instance = $Context.Instance
+            AllPlayerWindows = $script:Options.AllPlayerWindows
+            Restore = $false
+        }
+        Assert-ManagerIdentity $Context
+        $appearance = Invoke-ConfigHelper 'TitleBar' $Context.Install $windows
+        Write-Step "MuMu title bar: $appearance"
+    } catch {
+        Write-Warning "Could not save the MuMu title bar preference. $($_.Exception.Message)"
     }
 }
 
@@ -1559,9 +1606,27 @@ function Invoke-Install {
         Write-Step 'After root verification, the installer will reduce MuMu ads and reporting, including cached startup ads for this edition.'
     }
     $target = Invoke-Prepare
+    if (-not $script:Options.NoDebloat) {
+        Write-Host 'Enter sets up MuMu shortcuts without the trial button.'
+        Write-Host 'Type HIDE for all Android 12 launches in this edition, including Multi-Instance Manager.'
+        Write-Host 'HIDE can also hide Phone Model, Lineup Assistant and Game Tool Collection in the player toolbar.'
+    }
     $answer = Read-Host 'After Direct Install says Done, press Enter'
     if ($null -eq $answer) { throw 'No interactive confirmation. Run finalize after Direct Install finishes.' }
+    $script:Options.AllPlayerWindows = -not $script:Options.NoDebloat -and $answer.Trim() -eq 'HIDE'
     Invoke-Finalize -Context $target
+}
+
+function Restore-MuMuAppearance {
+    Assert-Administrator
+    $install = Resolve-MuMuInstall
+    $windows = @{
+        Player = @{ FileName = [IO.Path]::Combine($install.install_root,'nx_device\12.0\shell\MuMuNxDevice.exe') }
+        Main = @{ FileName = [IO.Path]::Combine($install.install_root,'nx_main\MuMuNxMain.exe') }
+        AllPlayerWindows = $false
+        Restore = $true
+    }
+    Write-Step (Invoke-ConfigHelper 'TitleBar' $install $windows)
 }
 
 function Open-MuMuManager {
@@ -1590,9 +1655,13 @@ Usage:
   Kitsune.bat debloat  [--instance INDEX] [--edition global|chinese] [--boots 1..5]
   Kitsune.bat play     [--instance INDEX] [--edition global|chinese]
   Kitsune.bat manager  [--edition global|chinese]
+  Kitsune.bat restore-ui [--edition global|chinese]
 
 Actions:
   install   Run prepare and finalize from one .bat command, pausing for the in-app step.
+            Enter sets up MuMu shortcuts. At that same prompt, HIDE also removes
+            the trial button from Android 12 players opened by the manager.
+            This can hide Phone Model, Lineup Assistant and Game Tool Collection.
   prepare   Repair verified MuMu base paths, enable MuMu root + writable system,
             capture vendor su, install the exact v31 APK, and verify the app has root.
   finalize  Verify Direct Install, authorize Shell on the first System Mode boot,
@@ -1602,9 +1671,11 @@ Actions:
             Disables the bundled Store and an unused factory MuMu accelerator.
             Keeps Android DNS, custom hosts files and game ad services unchanged.
             Disables cached Windows startup campaigns across the selected edition.
+            Styles matching per-user shortcuts for the manager and selected player.
   play      Open an Android 12 player with the trial button hidden for this launch.
   manager   Open the Windows manager with the same title bar style.
             Exit the target window first. These actions do not install or change root.
+  restore-ui  Restore the original toolbar on the next launch without changing root.
 
 Options:
   --instance INDEX       Optional override. By default, use the last/current MuMu instance.
@@ -1632,6 +1703,7 @@ function Invoke-Main {
         'Debloat' { Invoke-Qualify; return }
         'Play' { [void](Start-Instance -Context (New-Context) -StyleTitleBar -MaxAttempts 1); return }
         'Manager' { Open-MuMuManager; return }
+        'Restore-ui' { Restore-MuMuAppearance; return }
         default { throw "Unknown action '$($script:Options.Action)'. Use --help to list available actions." }
     }
 }

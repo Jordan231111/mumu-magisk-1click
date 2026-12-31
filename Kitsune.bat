@@ -21,6 +21,7 @@ if not exist "%HELPER%" goto MissingFiles
 if not exist "%CONFIG_HELPER%" goto MissingFiles
 if /i "%~1"=="play" goto EnterFolder
 if /i "%~1"=="manager" goto EnterFolder
+if /i "%~1"=="restore-ui" goto EnterFolder
 if not exist "%GUEST_SCRIPT%" goto MissingFiles
 if not exist "%KITSUNE_APK%" goto MissingFiles
 

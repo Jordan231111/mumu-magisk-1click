@@ -87,6 +87,100 @@ try {
 
     & {
         . $configDefinitions
+        $script:Options = @{ DryRun=$false; NoKill=$true }
+        $homeDir = Join-Path $testRoot 'Appearance & [profile]'
+        $desktop = Join-Path $homeDir 'Desktop'
+        $programs = Join-Path $homeDir 'Programs'
+        $local = Join-Path $homeDir 'Local AppData'
+        $support = Join-Path $local 'MuMu-Magisk-1Click\appearance'
+        $install = @{ edition='global'; install_root="$homeDir\Player" }
+        $windows = @{
+            Main=@{FileName="$homeDir\Player\nx_main\MuMuNxMain.exe"}
+            Player=@{FileName="$homeDir\Player\nx_device\12.0\shell\MuMuNxDevice.exe";Arguments='-v 7 --vm MuMuPlayerGlobal-12.0-7'}
+            Instance='7'; StyleBytes=[IO.File]::ReadAllBytes("$repoRoot\scripts\mumu-titlebar.qss"); DirectLink=$true
+        }
+        $shell = New-Object -ComObject WScript.Shell
+        foreach ($dir in $desktop,"$programs\MuMuPlayer",$local,"$homeDir\Player\nx_main","$homeDir\Player\nx_device\12.0\shell") {
+            [void][IO.Directory]::CreateDirectory($dir)
+        }
+        $good = "$desktop\MuMuPlayer.lnk"
+        $menu = "$programs\MuMuPlayer\MuMuPlayer.lnk"
+        $menuRoot = "$programs\MuMuPlayer.lnk"
+        $custom = "$desktop\MuMu-custom.lnk"
+        $wrong = "$desktop\MuMu-other.lnk"
+        $otherVm = "$desktop\MuMuPlayer 8.lnk"
+        foreach ($linkPath in $good,$menu,$menuRoot,$custom,$wrong,$otherVm) {
+            $lnk = $shell.CreateShortcut($linkPath)
+            $lnk.TargetPath = if ($linkPath -eq $wrong) { "$homeDir\Other\MuMuNxMain.exe" } else { $windows.Main.FileName }
+            $lnk.WorkingDirectory = $homeDir
+            $lnk.Description = 'Preserve me'
+            $lnk.Arguments = if ($linkPath -eq $custom) { '-stylesheet "my own.qss"' } elseif ($linkPath -eq $menu) { '' } else { '--from-shortcut' }
+            if ($linkPath -eq $otherVm) {
+                $lnk.TargetPath = $windows.Player.FileName
+                $lnk.Arguments = '-v 8 --vm MuMuPlayerGlobal-12.0-8'
+            }
+            $lnk.Save()
+        }
+        $original = (Get-FileHash -LiteralPath $good).Hash
+        $unrelated = (Get-FileHash -LiteralPath $custom,$wrong,$otherVm).Hash -join ','
+        [void](Set-MuMuLaunchAppearance $install $windows $desktop $programs $local)
+        $updated = $shell.CreateShortcut($good)
+        $styleArg = '-stylesheet "' + "$support\mumu-titlebar.qss" + '"'
+        Assert-True ($updated.Arguments -ceq "--from-shortcut $styleArg" -and $updated.Description -ceq 'Preserve me' -and
+            $updated.WorkingDirectory -eq $homeDir -and $updated.TargetPath -eq $windows.Main.FileName -and
+            $shell.CreateShortcut($menu).Arguments -ceq $styleArg -and
+            $shell.CreateShortcut($menuRoot).Arguments -ceq "--from-shortcut $styleArg") 'Standard MuMu links lost their original targets or options.'
+        Assert-True (((Get-FileHash -LiteralPath $custom,$wrong,$otherVm).Hash -join ',') -ceq $unrelated) 'An unrelated or customized link changed.'
+        Assert-True ((Get-FileHash -LiteralPath "$support\global-desktop-MuMuPlayer.lnk.bak").Hash -ceq $original) 'The first shortcut backup was not preserved.'
+        $time = [IO.File]::GetLastWriteTimeUtc($good)
+        [void](Set-MuMuLaunchAppearance $install $windows $desktop $programs $local)
+        Assert-True ($time -eq [IO.File]::GetLastWriteTimeUtc($good)) 'A second run rewrote a styled link.'
+        $direct = "$desktop\MuMuPlayer global - Android 12 (7).lnk"
+        $playerLink = $shell.CreateShortcut($direct)
+        Assert-True ($playerLink.TargetPath -eq $windows.Player.FileName -and
+            $playerLink.Arguments -ceq ($windows.Player.Arguments + ' ' + $styleArg)) 'The desktop link did not launch the chosen player directly.'
+        [IO.Directory]::Move($support,"$support.saved")
+        [void](Set-MuMuLaunchAppearance $install $windows $desktop $programs $local -Restore)
+        Assert-True ($shell.CreateShortcut($direct).Arguments -ceq $windows.Player.Arguments -and
+            $shell.CreateShortcut($good).Arguments -ceq '--from-shortcut' -and
+            $shell.CreateShortcut($menu).Arguments -ceq '') 'Restoring after a cleared cache lost the original shortcut arguments.'
+        Assert-True (((Get-FileHash -LiteralPath $custom,$wrong,$otherVm).Hash -join ',') -ceq $unrelated) 'Restore changed unrelated links.'
+        Assert-True (-not (Get-LocalShortcutFolder '\\server\remote\Desktop' -WarningAction SilentlyContinue)) 'Remote shortcut folders must be skipped.'
+        [IO.File]::AppendAllText("$support\mumu-titlebar.qss",'changed')
+        $failed=$false
+        try { [void](Set-MuMuLaunchAppearance $install $windows $desktop $programs $local) } catch { $failed=$true }
+        Assert-True ($failed -and $shell.CreateShortcut($good).Arguments -ceq '--from-shortcut') 'Published a link to an untrusted stylesheet.'
+
+        $overlay="$homeDir\Player\overlay\nx_device\12.0"
+        $features="$overlay\features.json"
+        $player=$windows.Player.FileName
+        [void][IO.Directory]::CreateDirectory($overlay)
+        [IO.File]::WriteAllText($player,'unrecognized layout')
+        Assert-True ((Set-MuMuPlayerAppearance $install $player -CreateProfile) -eq 'unsupported' -and -not [IO.File]::Exists($features)) 'An unknown build received an incomplete feature profile.'
+        $map = Get-PlayerFeatureProfile
+        $schema = @($map.feature.Keys | ForEach-Object { "feature.$_.enabled" }) -join [char]0
+        [IO.File]::WriteAllText($player,('x' * (256KB - 8)) + [char]0 + $schema + [char]0)
+        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'shortcuts' -and -not [IO.File]::Exists($features)) 'The broader profile was enabled without consent.'
+        Assert-True ((Set-MuMuPlayerAppearance $install $player -CreateProfile) -eq 'installed') 'A recognized layout could not install the title bar preference.'
+        $current=(Read-JsonFile $features).feature
+        Assert-True ($current.login.enabled -ceq 'false' -and $current.user_account.enabled -ceq 'true' -and
+            $current.updater.enabled -ceq 'true' -and $current.privacy_window_show.enabled -ceq 'true' -and
+            $current.key_mapper.enabled -ceq 'true' -and $current.volume.enabled -ceq 'true') 'Profile disabled unrelated essential controls.'
+        $originalProfile=[IO.File]::ReadAllBytes($features)
+        [IO.File]::AppendAllText($features,' ')
+        Assert-True ((Set-MuMuPlayerAppearance $install $player -Restore) -eq 'custom' -and [IO.File]::Exists($features)) 'Restore removed a modified feature file.'
+        Assert-True ((Set-MuMuPlayerAppearance $install $player -CreateProfile) -eq 'custom' -and
+            [IO.FileInfo]::new($features).Length -eq $originalProfile.Length + 1) 'Existing custom settings were replaced.'
+        [IO.File]::WriteAllBytes($features,$originalProfile)
+        Assert-True ((Set-MuMuPlayerAppearance $install $player -Restore) -eq 'restored' -and -not [IO.File]::Exists($features)) 'Restore left an owned player profile active.'
+        [IO.File]::AppendAllText($player,"feature.new_ui.enabled"+[char]0)
+        Assert-True ((Set-MuMuPlayerAppearance $install $player -CreateProfile) -eq 'unsupported' -and -not [IO.File]::Exists($features)) 'A new player feature would be silently disabled.'
+        [IO.File]::WriteAllBytes($features,$originalProfile)
+        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'unsupported' -and -not [IO.File]::Exists($features)) 'An obsolete managed profile was left active after an engine change.'
+    }
+
+    & {
+        . $configDefinitions
         $script:Options = @{ UserDataRoot = (Join-Path $testRoot 'profile [ads]'); DryRun = $true }
         $script:Editions = @{ global = @{ UserConfigFolder='MuMuPlayerGlobal' }; chinese = @{ UserConfigFolder='MuMuPlayer' } }
         $cache = Join-Path $script:Options.UserDataRoot 'MuMuPlayerGlobal\data\startupImage\imageManager.json'
@@ -521,10 +615,69 @@ try {
 
     & {
         . $kitsuneDefinitions
+        $script:Options = @{ Action='install'; NoDebloat=$false }
+        $target = [pscustomobject]@{Instance='7'}
+        function Invoke-Prepare { return $target }
+        function Read-Host { $script:PromptCount++; return $script:Response }
+        function Invoke-Finalize {
+            param($Context)
+            if ($Context -ne $target) { throw 'Installation lost the selected instance.' }
+            $script:FinishCount++
+        }
+        foreach ($case in @(
+            @{ Reply=''; All=$false }, @{ Reply='  hide '; All=$true },
+            @{ Reply='unrecognized'; All=$false }, @{ Reply='HIDE'; Skip=$true; All=$false }
+        )) {
+            $script:PromptCount = $script:FinishCount = 0
+            $script:Response = $case.Reply
+            $script:Options.NoDebloat = [bool]$case.Skip
+            Invoke-Install
+            Assert-True ($script:PromptCount -eq 1 -and $script:FinishCount -eq 1 -and
+                $script:Options.AllPlayerWindows -eq $case.All) 'The single Direct Install confirmation changed scope or added another prompt.'
+        }
+        $script:Response = $null
+        $script:FinishCount = 0
+        $refused = $false
+        try { Invoke-Install } catch { $refused = $_.Exception.Message -match 'No interactive confirmation' }
+        Assert-True ($refused -and -not $script:FinishCount) 'Installation continued after a missing Direct Install confirmation.'
+    }
+
+    & {
+        . $kitsuneDefinitions
+        # Exercise the actual module boundary without resolving any real shell folders.
+        $script:Options = @{Edition='global'}
+        $script:ConfigHelper = Join-Path $testRoot 'isolated-appearance.ps1'
+        [IO.File]::WriteAllText($script:ConfigHelper, @'
+$script:Options = @{}
+function Set-MuMuPlayerAppearance {
+    param($Install,$Player,[switch]$CreateProfile,[switch]$Restore)
+    if ($Install.edition -ne 'global' -or $Player -cne 'verified') { throw 'Invalid profile target.' }
+    if ($Restore) { return 'restored' }
+    if ($CreateProfile) { return 'installed' }
+    return 'shortcuts'
+}
+function Set-MuMuLaunchAppearance {
+    param($Install,$Windows,[switch]$Restore)
+    return "Direct=$($Windows.DirectLink) Restore=$($Restore.IsPresent)"
+}
+'@)
+        $windows = @{ Player=@{FileName='verified'}; AllPlayerWindows=$false; Restore=$false }
+        $source = @{edition='global'}
+        Assert-True ((Invoke-ConfigHelper TitleBar $source $windows) -match 'Direct=True Restore=False') 'The ordinary install lost its direct shortcut.'
+        $windows.AllPlayerWindows = $true
+        Assert-True ((Invoke-ConfigHelper TitleBar $source $windows) -match 'Direct=False Restore=False') 'The wider profile created an unnecessary desktop link.'
+        $windows.Restore = $true
+        Assert-True ((Invoke-ConfigHelper TitleBar $source $windows) -match 'restored.+Restore=True') 'Restore did not reach both appearance helpers.'
+    }
+
+    & {
+        . $kitsuneDefinitions
         $ctx = [pscustomobject]@{ Instance='7'; Install=@{edition='global'} }
         $script:RemoteSanitizer = '/data/local/tmp/mumu-magisk-test.sh'
         $script:Upload = @{ Context=$ctx; Path=$script:RemoteSanitizer; Hash=('a' * 64) }
-        $script:Calls = $script:Desktop = 0
+        $script:Calls = $script:Desktop = $script:Appearance = 0
+        function Get-VerifiedTitleBarStyle { @{Bytes=[byte[]]@(1,2)} }
+        function Get-MuMuWindowLaunch { param($Context,[switch]$ManagerWindow,$VerifiedStyle) @{FileName='test'} }
         function Assert-ManagerIdentity { param($Context) if ($Context -ne $ctx) { throw 'Wrong instance' } }
         function Invoke-ManagerShell {
             param($Context,$Command,$TimeoutSeconds,[switch]$AllowFailure)
@@ -533,8 +686,9 @@ try {
             return $script:Reply
         }
         function Invoke-ConfigHelper {
-            param($Action,$Install)
+            param($Action,$Install,$Windows)
             if ($Action -eq 'StartupPrivacy' -and $Install -eq $ctx.Install) { $script:Desktop++ }
+            if ($Action -eq 'TitleBar' -and $Install -eq $ctx.Install -and $Windows.Instance -ceq '7') { $script:Appearance++ }
             return 'disabled'
         }
         $marker = 'PRIVACY_OK hosts=filtered store=disabled accelerator=disabled usage=restricted'
@@ -551,11 +705,17 @@ try {
             $before = $script:Calls
             $refused = $false
             try { Invoke-PrivacySetup $ctx } catch { $refused = $_.Exception.Message -match 'Kitsune passed qualification' }
-            Assert-True ($refused -and $script:Calls -eq $before+1 -and $script:Desktop -eq 0) "Invalid privacy result accepted or retried: $case"
+            Assert-True ($refused -and $script:Calls -eq $before+1 -and $script:Desktop -eq 0 -and $script:Appearance -eq 0) "Invalid privacy result accepted or retried: $case"
         }
         $script:Reply.Text = $marker
         Invoke-PrivacySetup $ctx
-        Assert-True ($script:Desktop -eq 1) 'Windows privacy did not follow a verified guest result.'
+        Assert-True ($script:Desktop -eq 1 -and $script:Appearance -eq 1) 'Windows privacy did not follow a verified guest result.'
+        $originalAppData = $env:APPDATA
+        try {
+            $env:APPDATA = $testRoot
+            Invoke-PrivacySetup $ctx
+            Assert-True ($script:Desktop -eq 2 -and $script:Appearance -eq 1) 'A redirected integration run touched the shared player or Windows links.'
+        } finally { $env:APPDATA = $originalAppData }
     }
 
     $emptyRegistry = 'Registry::HKEY_CURRENT_USER\Software\mumu-correctness-no-install-' + [Guid]::NewGuid().ToString('N')

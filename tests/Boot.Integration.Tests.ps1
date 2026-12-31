@@ -13,6 +13,8 @@ param(
 # It creates its own instance and removes it even if a boot assertion fails.
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$script:RepositoryRoot = $repoRoot
+$script:TitleBarStyle = Join-Path $repoRoot 'scripts\mumu-titlebar.qss'
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\Kitsune.ps1'), [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count -gt 0) { throw 'Kitsune.ps1 has parse errors.' }
@@ -56,7 +58,9 @@ function Get-TestIdentity {
         if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link in disposable instance $path" }
     }
     $extra = [IO.File]::ReadAllText("$instancePath\configs\extra_config.json") | ConvertFrom-Json
-    if ($identity.error_code -ne 0 -or $identity.index -ne $context.Instance -or $identity.android_version -ne '12.0' -or
+    $version = [string]$identity.android_version
+    if (-not $identity.PSObject.Properties['android_version']) { $version = [string]$extra.series }
+    if ($identity.error_code -ne 0 -or $identity.index -ne $context.Instance -or $version -notin @('12','12.0') -or
         [int64]$identity.created_timestamp -le 0 -or [string]$identity.created_timestamp -ne [string]$extra.createTime -or
         ($ownedCreation -and $ownedCreation -ne $identity.created_timestamp) -or ($ownedName -and $ownedName -cne $extra.playerName)) {
         throw "Cannot prove ownership of index $index. Refusing further actions including deletion."
@@ -263,6 +267,50 @@ try {
         }
         $report.config_seconds = [math]::Round($watch.Elapsed.TotalSeconds, 3)
         Write-Step 'Verified preview, setup, repeat and byte-for-byte restore on the disposable guest'
+        # Exercise an ordinary Windows shortcut on this guest. All shell folders
+        # are fixtures, and no shared engine preference is installed.
+        if ([IO.File]::Exists("$($context.Install.install_root)\nx_device\12.0\shell\MuMuNxDevice.exe") -and
+            [IO.File]::Exists("$($context.Install.install_root)\nx_main\MuMuNxMain.exe")) {
+            [void](Get-TestIdentity)
+            $fixtureDir = Join-Path $instancePath "$testName\Shortcut test"
+            foreach ($folder in 'Desktop','Programs','Local') {
+                [void][IO.Directory]::CreateDirectory("$fixtureDir\$folder")
+            }
+            $windows = @{
+                Main = Get-MuMuWindowLaunch $context -ManagerWindow
+                Player = Get-MuMuWindowLaunch $context
+                Instance = $context.Instance
+                StyleBytes = (Get-VerifiedTitleBarStyle).Bytes
+                DirectLink = $true
+            }
+            & $configModule {
+                param($Install,$Windows,$Dir)
+                Set-MuMuLaunchAppearance $Install $Windows "$Dir\Desktop" "$Dir\Programs" "$Dir\Local"
+            } $context.Install $windows $fixtureDir | Out-Null
+            $links = [IO.Directory]::GetFiles("$fixtureDir\Desktop",'MuMu*.lnk')
+            if ($links.Count -ne 1) { throw 'Expected a single test player shortcut.' }
+            $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($links[0])
+            if ($shortcut.TargetPath -ne $windows.Player.FileName -or
+                -not $shortcut.Arguments.StartsWith("-v $index --vm $vmName -stylesheet ")) { throw 'Unexpected shortcut target.' }
+            [void](Get-TestIdentity)
+            Assert-ManagerIdentity $context
+            $deadline = (Get-ClockMs) + 120000
+            Start-Process -FilePath $links[0]
+            do {
+                Wait-UntilNextProbe $deadline 500
+                $running = Get-InstanceInfo $context -Deadline $deadline
+            } while (-not $running.is_android_started -and (Get-ClockMs) -lt $deadline)
+            $started = Get-TestIdentity
+            $player = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$started.pid)" -Property ExecutablePath,CommandLine -OperationTimeoutSec 5
+            if (-not $running.is_android_started -or $running.pid -ne $started.pid -or
+                $player.ExecutablePath -ne $windows.Player.FileName -or
+                -not $player.CommandLine.EndsWith($shortcut.Arguments,[StringComparison]::Ordinal)) {
+                throw 'Windows did not start the verified guest using the saved title bar style.'
+            }
+            Assert-Android12Guest $context
+            $report.shortcut_boot = $true
+            Write-Step 'Verified an ordinary shortcut launch on the disposable guest'
+        }
         if ($KitsuneInstall) { [void](Start-Instance $context) }
     }
     if ($KitsuneInstall) {
