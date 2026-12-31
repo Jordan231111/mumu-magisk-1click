@@ -126,7 +126,7 @@ try {
     $result = Invoke-Recipe ($first.TrimEnd('"') + ' finalize --instance 2"') $runRoot $cacheRoot
     if ($result.ExitCode -ne 7 -or $result.Text -notmatch 'TEST_KITSUNE finalize --instance 2') { throw "Resume lost arguments or status. $($result.Text)" }
     $assertions++
-    foreach ($action in 'debloat --instance 2','--no-debloat','play --instance 2','manager --edition global') {
+    foreach ($action in 'debloat --instance 2','--no-debloat','play --instance 2','manager --edition global','restore-ui --edition global') {
         $result = Invoke-Recipe ($first.TrimEnd('"') + ' ' + $action + '"') $runRoot $cacheRoot
         $expected = if ($action -eq '--no-debloat') { 'install --no-debloat' } else { $action }
         if ($result.ExitCode -ne 0 -or -not $result.Text.Contains("TEST_KITSUNE $expected")) {

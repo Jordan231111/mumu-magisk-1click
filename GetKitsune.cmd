@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 rem The internet-facing step finishes before Kitsune.bat can request elevation.
 rem Pin raw Git bytes, including LF endings, to a single reviewed runtime commit.
-set "MUMU_REVISION=f513bcd03a455eb7dd2a5f6b6784607a20407b69"
+set "MUMU_REVISION=a97f8082af8b233cd1e48b96da3b5743cdf93a9e"
 set "MUMU_SOURCE=https://raw.githubusercontent.com/Jordan231111/mumu-magisk-1click/%MUMU_REVISION%/"
 if not defined LOCALAPPDATA (
     echo Cannot find your Local AppData folder. Use the extracted ZIP instead. 1>&2
@@ -11,7 +11,7 @@ if not defined LOCALAPPDATA (
 set "MUMU_HOME=%LOCALAPPDATA%\MuMu-Magisk-1Click"
 set "MUMU_PACKAGE=%MUMU_HOME%\%MUMU_REVISION%"
 set "MUMU_WINDOW_ONLY="
-for %%A in (play manager) do if /i "%~1"=="%%A" set "MUMU_WINDOW_ONLY=1"
+for %%A in (play manager restore-ui) do if /i "%~1"=="%%A" set "MUMU_WINDOW_ONLY=1"
 if defined MUMU_WINDOW_ONLY if not exist "%MUMU_PACKAGE%\" set "MUMU_PACKAGE=%MUMU_PACKAGE%-ui"
 set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules"
 
@@ -19,9 +19,9 @@ echo Checking the MuMu Android 12 Kitsune installer...
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy RemoteSigned -Command ^
  "$ErrorActionPreference='Stop'; try {" ^
  "$files=[ordered]@{" ^
- "  'Kitsune.bat'='26145F6D98DF12F8CD54E06A6D0A50A274CC7095A0E9B060F8F1CEA11B36BB37';" ^
- "  'scripts/Kitsune.ps1'='906EA8CDB3D0A5B8EDC015963648817B53E828BC32EFC2478A722E817643BD0C';" ^
- "  'scripts/MuMuConfig.ps1'='246CE71396C8076EFF8E0C7856619D16DFF16A9D8FF70F76B26E3DE92B04ED28';" ^
+ "  'Kitsune.bat'='E9AC2DD224C8993A2E936CB898A1A383F4CDC434D2706CDEF512BDC5247BD17B';" ^
+ "  'scripts/Kitsune.ps1'='8FE54617325D01CBCE99D7F4B5EE42F3271F2657753FFD2F4AFB67B2A24787D0';" ^
+ "  'scripts/MuMuConfig.ps1'='574605346B4E5832EF2283352CDE45C4DEC603057B87CB435B2B115627B53BAF';" ^
  "  'scripts/mumu-guest-sanitize.sh'='BEB135ECA17B661600D2530A5618FAB90C085F87B167DEC3AF9EEF340F2B6F96';" ^
  "  'scripts/mumu-titlebar.qss'='7948AEF16C33015F8F710A4B802EB53F0767B4D1EB196E20FF65310CCE1B5B21';" ^
  "  'Tools/app-release.apk'='FAC319D2DE262FCFFF1684E13E1A5C61C486D2A773A7A8FFCFDBFE6F763A7FD4';" ^
@@ -64,5 +64,5 @@ if not "%errorlevel%"=="0" exit /b 1
 
 rem Transfer control without CALL so cmd does not expand the arguments twice.
 set "MUMU_ACTION=install"
-for %%A in (install prepare finalize qualify debloat play manager) do if /i "%~1"=="%%A" set "MUMU_ACTION="
+for %%A in (install prepare finalize qualify debloat play manager restore-ui) do if /i "%~1"=="%%A" set "MUMU_ACTION="
 "%MUMU_PACKAGE%\Kitsune.bat" %MUMU_ACTION% %*
