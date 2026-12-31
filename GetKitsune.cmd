@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 rem The internet-facing step finishes before Kitsune.bat can request elevation.
 rem Pin raw Git bytes, including LF endings, to a single reviewed runtime commit.
-set "MUMU_REVISION=d927a31b5f44d2392379a33a04d015441d6af1fa"
+set "MUMU_REVISION=f513bcd03a455eb7dd2a5f6b6784607a20407b69"
 set "MUMU_SOURCE=https://raw.githubusercontent.com/Jordan231111/mumu-magisk-1click/%MUMU_REVISION%/"
 if not defined LOCALAPPDATA (
     echo Cannot find your Local AppData folder. Use the extracted ZIP instead. 1>&2
@@ -20,7 +20,7 @@ echo Checking the MuMu Android 12 Kitsune installer...
  "$ErrorActionPreference='Stop'; try {" ^
  "$files=[ordered]@{" ^
  "  'Kitsune.bat'='26145F6D98DF12F8CD54E06A6D0A50A274CC7095A0E9B060F8F1CEA11B36BB37';" ^
- "  'scripts/Kitsune.ps1'='E9304E97FECEA34DEF0BC21D2E57A8A15F47EE120A526C472CE452A6085DE89A';" ^
+ "  'scripts/Kitsune.ps1'='906EA8CDB3D0A5B8EDC015963648817B53E828BC32EFC2478A722E817643BD0C';" ^
  "  'scripts/MuMuConfig.ps1'='246CE71396C8076EFF8E0C7856619D16DFF16A9D8FF70F76B26E3DE92B04ED28';" ^
  "  'scripts/mumu-guest-sanitize.sh'='BEB135ECA17B661600D2530A5618FAB90C085F87B167DEC3AF9EEF340F2B6F96';" ^
  "  'scripts/mumu-titlebar.qss'='7948AEF16C33015F8F710A4B802EB53F0767B4D1EB196E20FF65310CCE1B5B21';" ^
