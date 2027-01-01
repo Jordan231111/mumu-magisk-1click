@@ -9,7 +9,6 @@ $script:Options = @{
     GuestScript = $null
     Boots       = 1
     NoDebloat   = $false
-    AllPlayerWindows = $false
 }
 
 $script:ExpectedApkSha256 = 'fac319d2de262fcfff1684e13e1a5c61c486d2a773a7a8ffcfdbfe6f763a7fd4'
@@ -288,7 +287,7 @@ function Invoke-ConfigHelper {
         } elseif ($Action -eq 'TitleBar') {
             $restore = [bool]$Windows.Restore
             try {
-                $status = Set-MuMuPlayerAppearance $Install $Windows.Player.FileName -CreateProfile:([bool]$Windows.AllPlayerWindows) -Restore:$restore
+                $status = Set-MuMuPlayerAppearance $Install $Windows.Player.FileName -Restore:$restore
             } catch {
                 if ($restore) { throw }
                 Write-Warning "Could not apply the player preference. $($_.Exception.Message)"
@@ -296,10 +295,11 @@ function Invoke-ConfigHelper {
             }
             if ($status -eq 'custom') { Write-Warning 'Preserved the existing custom MuMu player configuration.' }
             if ($status -eq 'unsupported') { Write-Warning 'This MuMu layout does not support the player preference.' }
+            if ($status -eq 'pinned') { Write-Host 'Using shortcuts to preserve pinned MuMu toolbar tools.' }
             $Windows.DirectLink = $status -ne 'installed'
             $summary = Set-MuMuLaunchAppearance -Install $Install -Windows $Windows -Restore:$restore
             if ($restore) { return "Player profile $status. $summary Restart MuMu to see the changes." }
-            if ($status -eq 'installed') { return "Trial button hidden on future Android 12 player launches in this edition. $summary" }
+            if ($status -eq 'installed') { return "Trial button disabled for Android 12 launches in this edition, including Multi-Instance Manager. $summary" }
             return "$summary Opening the player inside Multi-Instance Manager can still show the trial button."
         } elseif ($Action -eq 'RepairBasePaths') { Repair-MuMuBaseImagePaths $Install }
         else { throw "Unknown configuration action: $Action" }
@@ -1539,7 +1539,6 @@ function Invoke-PrivacySetup {
             Main = Get-MuMuWindowLaunch $Context -ManagerWindow -VerifiedStyle $style
             StyleBytes = $style.Bytes
             Instance = $Context.Instance
-            AllPlayerWindows = $script:Options.AllPlayerWindows
             Restore = $false
         }
         Assert-ManagerIdentity $Context
@@ -1603,17 +1602,13 @@ function Invoke-Qualify {
 
 function Invoke-Install {
     if (-not $script:Options.NoDebloat) {
-        Write-Step 'After root verification, the installer will reduce MuMu ads and reporting, including cached startup ads for this edition.'
+        Write-Step 'After root verification, the installer will reduce MuMu ads and reporting and apply the trial button settings.'
+        Write-Host 'Hiding the trial button across Android 12 players can hide Phone Model, Lineup Assistant and Game Tool Collection.'
+        Write-Host 'If any of those tools are pinned, the installer will use shortcuts to preserve them.'
     }
     $target = Invoke-Prepare
-    if (-not $script:Options.NoDebloat) {
-        Write-Host 'Enter sets up MuMu shortcuts without the trial button.'
-        Write-Host 'Type HIDE for all Android 12 launches in this edition, including Multi-Instance Manager.'
-        Write-Host 'HIDE can also hide Phone Model, Lineup Assistant and Game Tool Collection in the player toolbar.'
-    }
     $answer = Read-Host 'After Direct Install says Done, press Enter'
     if ($null -eq $answer) { throw 'No interactive confirmation. Run finalize after Direct Install finishes.' }
-    $script:Options.AllPlayerWindows = -not $script:Options.NoDebloat -and $answer.Trim() -eq 'HIDE'
     Invoke-Finalize -Context $target
 }
 
@@ -1623,7 +1618,6 @@ function Restore-MuMuAppearance {
     $windows = @{
         Player = @{ FileName = [IO.Path]::Combine($install.install_root,'nx_device\12.0\shell\MuMuNxDevice.exe') }
         Main = @{ FileName = [IO.Path]::Combine($install.install_root,'nx_main\MuMuNxMain.exe') }
-        AllPlayerWindows = $false
         Restore = $true
     }
     Write-Step (Invoke-ConfigHelper 'TitleBar' $install $windows)
@@ -1659,9 +1653,7 @@ Usage:
 
 Actions:
   install   Run prepare and finalize from one .bat command, pausing for the in-app step.
-            Enter sets up MuMu shortcuts. At that same prompt, HIDE also removes
-            the trial button from Android 12 players opened by the manager.
-            This can hide Phone Model, Lineup Assistant and Game Tool Collection.
+            Press Enter after Direct Install finishes. Privacy settings apply automatically.
   prepare   Repair verified MuMu base paths, enable MuMu root + writable system,
             capture vendor su, install the exact v31 APK, and verify the app has root.
   finalize  Verify Direct Install, authorize Shell on the first System Mode boot,
@@ -1671,6 +1663,9 @@ Actions:
             Disables the bundled Store and an unused factory MuMu accelerator.
             Keeps Android DNS, custom hosts files and game ad services unchanged.
             Disables cached Windows startup campaigns across the selected edition.
+            Hides the trial button for supported Android 12 players in this edition.
+            Phone Model, Lineup Assistant and Game Tool Collection may disappear.
+            If any are pinned, only the shortcut style is applied to the title bar.
             Styles matching per-user shortcuts for the manager and selected player.
   play      Open an Android 12 player with the trial button hidden for this launch.
   manager   Open the Windows manager with the same title bar style.

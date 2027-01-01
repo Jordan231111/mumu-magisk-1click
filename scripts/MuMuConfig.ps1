@@ -997,8 +997,7 @@ function Set-MuMuMarketingGuide {
 function Get-PlayerFeatureProfile {
     # MuMu reads this file as an allow-list, not as an override. Preserve
     # the default values of all switches exposed by the Android 12 player
-    # except login (the trial entry). Some toolbar items have no switch in
-    # this format, so creating a profile requires the explicit HIDE choice.
+    # except login (the trial entry).
     $enabled = @(
         'customer_service','tabbar','topbar','message_center','main_menu','user_account','setting_center',
         'diagnosis','faq','feedback','updater','about_us','restart','tool_menu','android_item','multi_task',
@@ -1046,8 +1045,26 @@ function Test-PlayerFeatureSchema {
     return $seen.SetEquals($expected)
 }
 
+function Test-MuMuPinnedPlayerTool {
+    param($Install)
+    # The shared profile cannot express these three tools. On launch MuMu
+    # permanently removes their pins, even if the profile is later removed.
+    foreach ($dir in Get-InstanceDirectories $Install) {
+        $path = [IO.Path]::Combine($dir.FullName,'configs','customer_config.json')
+        Assert-NoLinks $path $Install.vms_path
+        if (-not [IO.File]::Exists($path)) { continue }
+        $toolbar = (Read-JsonFile $path).setting.toolbar
+        foreach ($items in $toolbar.topmost_items, $toolbar.shown_item) {
+            if ($null -eq $items) { continue }
+            if ($items -isnot [string]) { throw "Unrecognized toolbar layout in $path" }
+            if ($items -match '(?:^|,)\s*k(?:PhoneModel|LineupAssistant|GameToolCollection)\s*(?:,|$)') { return $true }
+        }
+    }
+    return $false
+}
+
 function Set-MuMuPlayerAppearance {
-    param($Install, [string]$Player, [switch]$CreateProfile, [switch]$Restore)
+    param($Install, [string]$Player, [switch]$Restore)
     $root = Assert-LocalPath $Install.install_root
     if ($Player -ne [IO.Path]::Combine($root,'nx_device\12.0\shell\MuMuNxDevice.exe')) { throw 'Unexpected Android 12 player path.' }
     Assert-NoLinks $Player
@@ -1058,22 +1075,27 @@ function Set-MuMuPlayerAppearance {
     $features = Get-PlayerFeatureProfile
     $text = ConvertTo-Json -InputObject $features -Depth 5 -Compress
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
-    if ([IO.File]::Exists($path)) {
+    $managed = [IO.File]::Exists($path)
+    if ($managed) {
         if ([IO.FileInfo]::new($path).Length -ne $bytes.Length) { return 'custom' }
         $original = [IO.File]::ReadAllBytes($path)
         if (-not [Linq.Enumerable]::SequenceEqual($original,$bytes)) { return 'custom' }
-        # On a subsequent run, retire our own allow-list if a player update
-        # added controls. Leave any vendor or user edits entirely alone.
-        if (-not $Restore -and (Test-PlayerFeatureSchema $Player $features)) { return 'installed' }
+    }
+
+    # Retire only our exact profile if a MuMu update adds controls or a
+    # player now has a pinned tool that this profile would remove.
+    if ($Restore -and -not $managed) { return 'absent' }
+    $skip = if ($Restore) { 'restored' }
+            elseif (Test-MuMuPinnedPlayerTool $Install) { 'pinned' }
+            elseif (-not (Test-PlayerFeatureSchema $Player $features)) { 'unsupported' }
+    if ($skip) {
+        if (-not $managed) { return $skip }
         if ($script:Options.DryRun) { return 'would-restore' }
         Assert-FileUnchanged @{Path=$path; Original=$original}
         [IO.File]::Delete($path)
-        if ($Restore) { return 'restored' }
-        return 'unsupported'
+        return $skip
     }
-    if ($Restore) { return 'absent' }
-    if (-not $CreateProfile) { return 'shortcuts' }
-    if (-not (Test-PlayerFeatureSchema $Player $features)) { return 'unsupported' }
+    if ($managed) { return 'installed' }
     if ($script:Options.DryRun) { return 'would-install' }
     $plan = New-ChangePlan
     $plan.Files.Add(@{Path=$path; Original=$null; Bytes=$bytes})

@@ -93,7 +93,7 @@ try {
         $programs = Join-Path $homeDir 'Programs'
         $local = Join-Path $homeDir 'Local AppData'
         $support = Join-Path $local 'MuMu-Magisk-1Click\appearance'
-        $install = @{ edition='global'; install_root="$homeDir\Player" }
+        $install = @{ edition='global'; install_root="$homeDir\Player"; vms_path="$homeDir\Player\vms" }
         $windows = @{
             Main=@{FileName="$homeDir\Player\nx_main\MuMuNxMain.exe"}
             Player=@{FileName="$homeDir\Player\nx_device\12.0\shell\MuMuNxDevice.exe";Arguments='-v 7 --vm MuMuPlayerGlobal-12.0-7'}
@@ -155,13 +155,20 @@ try {
         $features="$overlay\features.json"
         $player=$windows.Player.FileName
         [void][IO.Directory]::CreateDirectory($overlay)
+        foreach ($name in 'MuMuPlayerGlobal-12.0-7','MuMuPlayerGlobal-12.0-8','MuMuPlayerGlobal-15.0-0','MuMuPlayer-12.0-2') {
+            $cfg = [IO.Directory]::CreateDirectory("$($install.vms_path)\$name\configs")
+            $items = if ($name -like 'MuMuPlayerGlobal-12.0-*') { 'kUnknown,kKeymap,kBack' } else { 'kUnknown,kPhoneModel,kBack' }
+            [IO.File]::WriteAllText("$($cfg.FullName)\customer_config.json",'{"setting":{"toolbar":{"topmost_items":"' + $items + '"}}}')
+        }
         [IO.File]::WriteAllText($player,'unrecognized layout')
-        Assert-True ((Set-MuMuPlayerAppearance $install $player -CreateProfile) -eq 'unsupported' -and -not [IO.File]::Exists($features)) 'An unknown build received an incomplete feature profile.'
+        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'unsupported' -and -not [IO.File]::Exists($features)) 'An unknown build received an incomplete feature profile.'
         $map = Get-PlayerFeatureProfile
         $schema = @($map.feature.Keys | ForEach-Object { "feature.$_.enabled" }) -join [char]0
         [IO.File]::WriteAllText($player,('x' * (256KB - 8)) + [char]0 + $schema + [char]0)
-        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'shortcuts' -and -not [IO.File]::Exists($features)) 'The broader profile was enabled without consent.'
-        Assert-True ((Set-MuMuPlayerAppearance $install $player -CreateProfile) -eq 'installed') 'A recognized layout could not install the title bar preference.'
+        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'installed' -and [IO.File]::Exists($features)) 'Normal privacy setup did not install the player preference.'
+        $firstWrite = [IO.File]::GetLastWriteTimeUtc($features)
+        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'installed' -and
+            [IO.File]::GetLastWriteTimeUtc($features) -eq $firstWrite) 'A repeat install rewrote the managed profile.'
         $current=(Read-JsonFile $features).feature
         Assert-True ($current.login.enabled -ceq 'false' -and $current.user_account.enabled -ceq 'true' -and
             $current.updater.enabled -ceq 'true' -and $current.privacy_window_show.enabled -ceq 'true' -and
@@ -169,12 +176,23 @@ try {
         $originalProfile=[IO.File]::ReadAllBytes($features)
         [IO.File]::AppendAllText($features,' ')
         Assert-True ((Set-MuMuPlayerAppearance $install $player -Restore) -eq 'custom' -and [IO.File]::Exists($features)) 'Restore removed a modified feature file.'
-        Assert-True ((Set-MuMuPlayerAppearance $install $player -CreateProfile) -eq 'custom' -and
+        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'custom' -and
             [IO.FileInfo]::new($features).Length -eq $originalProfile.Length + 1) 'Existing custom settings were replaced.'
         [IO.File]::WriteAllBytes($features,$originalProfile)
         Assert-True ((Set-MuMuPlayerAppearance $install $player -Restore) -eq 'restored' -and -not [IO.File]::Exists($features)) 'Restore left an owned player profile active.'
+        $other = "$($install.vms_path)\MuMuPlayerGlobal-12.0-8\configs\customer_config.json"
+        $stock = [IO.File]::ReadAllText($other)
+        foreach ($pin in 'kPhoneModel','kLineupAssistant','kGameToolCollection') {
+            $pinned = $stock.Replace('kKeymap',"kKeymap,$pin")
+            [IO.File]::WriteAllText($other,$pinned)
+            Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'pinned' -and
+                -not [IO.File]::Exists($features) -and [IO.File]::ReadAllText($other) -ceq $pinned) "The shared profile would discard $pin on a different instance."
+        }
+        [IO.File]::WriteAllBytes($features,$originalProfile)
+        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'pinned' -and -not [IO.File]::Exists($features)) 'A newly pinned tool was ignored during a repeat run.'
+        [IO.File]::WriteAllText($other,$stock)
         [IO.File]::AppendAllText($player,"feature.new_ui.enabled"+[char]0)
-        Assert-True ((Set-MuMuPlayerAppearance $install $player -CreateProfile) -eq 'unsupported' -and -not [IO.File]::Exists($features)) 'A new player feature would be silently disabled.'
+        Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'unsupported' -and -not [IO.File]::Exists($features)) 'A new player feature would be silently disabled.'
         [IO.File]::WriteAllBytes($features,$originalProfile)
         Assert-True ((Set-MuMuPlayerAppearance $install $player) -eq 'unsupported' -and -not [IO.File]::Exists($features)) 'An obsolete managed profile was left active after an engine change.'
     }
@@ -615,59 +633,63 @@ try {
 
     & {
         . $kitsuneDefinitions
-        $script:Options = @{ Action='install'; NoDebloat=$false }
-        $target = [pscustomobject]@{Instance='7'}
+        # Route Direct Install through the actual profile code. Stub Windows
+        # shortcut access and all guest actions, keeping writes in the fixture.
+        $script:Options = @{ Action='install'; NoDebloat=$false; Edition='global' }
+        $root = Join-Path $testRoot 'confirmation'
+        $source = @{edition='global'; install_root=$root; vms_path="$root\vms"}
+        [void][IO.Directory]::CreateDirectory("$root\vms\MuMuPlayerGlobal-12.0-7\configs")
+        $target = [pscustomobject]@{Instance='7'; Install=$source}
+        $player = "$root\nx_device\12.0\shell\MuMuNxDevice.exe"
+        $features = "$root\overlay\nx_device\12.0\features.json"
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($features))
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($player))
+        $map = & { . $configDefinitions; Get-PlayerFeatureProfile }
+        $schema = @($map.feature.Keys | ForEach-Object { "feature.$_.enabled" }) -join [char]0
+        [IO.File]::WriteAllText($player,([string][char]0 + $schema + [char]0))
+        $script:ConfigHelper = Join-Path $testRoot 'isolated-appearance.ps1'
+        $helper = '$script:Options = @{}' + [Environment]::NewLine + $configDefinitions.ToString() + [Environment]::NewLine + @'
+function Set-MuMuLaunchAppearance {
+    param($Install,$Windows,[switch]$Restore)
+    return "Direct=$($Windows.DirectLink) Restore=$($Restore.IsPresent)"
+}
+'@
+        [IO.File]::WriteAllText($script:ConfigHelper,$helper)
+        $windows = @{ Player=@{FileName=$player}; Restore=$false }
         function Invoke-Prepare { return $target }
         function Read-Host { $script:PromptCount++; return $script:Response }
         function Invoke-Finalize {
             param($Context)
             if ($Context -ne $target) { throw 'Installation lost the selected instance.' }
             $script:FinishCount++
+            if (-not $script:Options.NoDebloat) { Invoke-ConfigHelper TitleBar $Context.Install $windows }
         }
         foreach ($case in @(
-            @{ Reply=''; All=$false }, @{ Reply='  hide '; All=$true },
-            @{ Reply='unrecognized'; All=$false }, @{ Reply='HIDE'; Skip=$true; All=$false }
+            @{ Reply='' }, @{ Reply='  hide ' }, @{ Reply=''; Skip=$true }, @{ Reply='HIDE'; Skip=$true }
         )) {
             $script:PromptCount = $script:FinishCount = 0
             $script:Response = $case.Reply
             $script:Options.NoDebloat = [bool]$case.Skip
-            Invoke-Install
-            Assert-True ($script:PromptCount -eq 1 -and $script:FinishCount -eq 1 -and
-                $script:Options.AllPlayerWindows -eq $case.All) 'The single Direct Install confirmation changed scope or added another prompt.'
+            $result = Invoke-Install
+            Assert-True ($script:PromptCount -eq 1 -and $script:FinishCount -eq 1) 'The single Direct Install confirmation changed.'
+            Assert-True ([IO.File]::Exists($features) -eq (-not $case.Skip)) 'The ordinary install did not apply the profile or ignored --no-debloat.'
+            if (-not $case.Skip) {
+                Assert-True ($result -match 'Direct=False Restore=False') 'The persistent profile also created an unnecessary desktop link.'
+                $windows.Restore = $true
+                $restored = Invoke-ConfigHelper TitleBar $source $windows
+                Assert-True ($restored -match 'restored.+Restore=True' -and -not [IO.File]::Exists($features)) 'Restore did not reach both appearance helpers.'
+                $windows.Restore = $false
+            }
         }
+        $script:Options.NoDebloat = $false
         $script:Response = $null
         $script:FinishCount = 0
         $refused = $false
         try { Invoke-Install } catch { $refused = $_.Exception.Message -match 'No interactive confirmation' }
-        Assert-True ($refused -and -not $script:FinishCount) 'Installation continued after a missing Direct Install confirmation.'
-    }
-
-    & {
-        . $kitsuneDefinitions
-        # Exercise the actual module boundary without resolving any real shell folders.
-        $script:Options = @{Edition='global'}
-        $script:ConfigHelper = Join-Path $testRoot 'isolated-appearance.ps1'
-        [IO.File]::WriteAllText($script:ConfigHelper, @'
-$script:Options = @{}
-function Set-MuMuPlayerAppearance {
-    param($Install,$Player,[switch]$CreateProfile,[switch]$Restore)
-    if ($Install.edition -ne 'global' -or $Player -cne 'verified') { throw 'Invalid profile target.' }
-    if ($Restore) { return 'restored' }
-    if ($CreateProfile) { return 'installed' }
-    return 'shortcuts'
-}
-function Set-MuMuLaunchAppearance {
-    param($Install,$Windows,[switch]$Restore)
-    return "Direct=$($Windows.DirectLink) Restore=$($Restore.IsPresent)"
-}
-'@)
-        $windows = @{ Player=@{FileName='verified'}; AllPlayerWindows=$false; Restore=$false }
-        $source = @{edition='global'}
-        Assert-True ((Invoke-ConfigHelper TitleBar $source $windows) -match 'Direct=True Restore=False') 'The ordinary install lost its direct shortcut.'
-        $windows.AllPlayerWindows = $true
-        Assert-True ((Invoke-ConfigHelper TitleBar $source $windows) -match 'Direct=False Restore=False') 'The wider profile created an unnecessary desktop link.'
-        $windows.Restore = $true
-        Assert-True ((Invoke-ConfigHelper TitleBar $source $windows) -match 'restored.+Restore=True') 'Restore did not reach both appearance helpers.'
+        Assert-True ($refused -and -not $script:FinishCount -and -not [IO.File]::Exists($features)) 'Missing Direct Install confirmation was accepted as Enter.'
+        [IO.File]::WriteAllText($features,'{"custom":true}')
+        $fallback = Invoke-ConfigHelper TitleBar $source $windows
+        Assert-True ($fallback -match 'Direct=True Restore=False' -and [IO.File]::ReadAllText($features) -ceq '{"custom":true}') 'Custom profile did not fall back to a direct player shortcut.'
     }
 
     & {
