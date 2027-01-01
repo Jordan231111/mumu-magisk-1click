@@ -62,7 +62,7 @@ The installer verifies root, disables the supported MuMu Store and unused factor
 
 It also switches off cached startup ads for this MuMu edition on Windows. It backs up the shared ad cache and marks it read-only when changed. Some MuMu ads and tracking may remain.
 
-The installer hides the trial button on supported Desktop and Start Menu shortcuts. To cover launches from **Multi-Instance Manager** too, type `HIDE` instead of pressing Enter in step 4. This affects all Android 12 players in that edition and can hide Phone Model, Lineup Assistant and Game Tool Collection. Run `.\GetKitsune.cmd restore-ui` to restore the toolbar.
+The installer hides the trial button across supported Android 12 players in this edition. This can also hide Phone Model, Lineup Assistant and Game Tool Collection. If any are pinned, the installer keeps them and hides the banner only on shortcut launches. Run `.\GetKitsune.cmd restore-ui` to restore the toolbar.
 
 </details>
 
